@@ -89,7 +89,7 @@ PHASES = (
     "CLEANUP",
 )
 DECISION_TYPES = ("priority", "attack", "block")
-CARD_FEATURES = len(TYPE_WORDS) + 5 + len(PIPS) + 1 + len(KEYWORDS) + 3
+CARD_FEATURES = len(TYPE_WORDS) + 5 + len(PIPS) + 1 + len(KEYWORDS) + 6
 GLOBAL_FEATURES = 10 + 6 + len(PHASES) + 1 + len(DECISION_TYPES)
 _COST_SYMBOL = re.compile(r"\{([^}]*)\}")
 
@@ -185,6 +185,15 @@ def card_features(card: Dict[str, Any]) -> List[float]:
         min(float(card.get("dmg", 0)), 10.0) / 10.0,
         min(float(card.get("p1p1", 0)), 5.0) / 5.0,
         min(float(card.get("m1m1", 0)), 5.0) / 5.0,
+    ]
+    # Schema v5 (combat1): per-card combat assignment state, emitted by the
+    # bridge from the Combat object and null-safe outside combat: atk/blk
+    # flags and the number of blockers assigned to this attacker. Decisions
+    # recorded before v5 lack the keys, so they encode as zeros.
+    feats += [
+        1.0 if card.get("atk") else 0.0,
+        1.0 if card.get("blk") else 0.0,
+        min(float(card.get("blockcnt", 0)), 5.0) / 5.0,
     ]
     return feats
 

@@ -154,6 +154,22 @@ def test_feature_sizes_and_pips() -> None:
     assert len(hybrid) == CARD_FEATURES
 
 
+def test_schema_v5_combat_fields() -> None:
+    # Pre-v5 decision dicts (no combat keys) encode the new slots as zeros.
+    legacy = card_features(BEAR)
+    assert legacy[-3:] == [0.0, 0.0, 0.0]
+    # v5 appends atk/blk/blockcnt as the last three per-card features;
+    # blockcnt saturates at 5 blockers.
+    attacking = card_features(dict(BEAR, atk=True, blk=False, blockcnt=2))
+    assert attacking[-3:] == [1.0, 0.0, 0.4]
+    blocking = card_features(dict(BEAR, atk=False, blk=True, blockcnt=0))
+    assert blocking[-3:] == [0.0, 1.0, 0.0]
+    saturated = card_features(dict(BEAR, atk=True, blk=False, blockcnt=9))
+    assert saturated[-3:] == [1.0, 0.0, 1.0]
+    assert len(attacking) == CARD_FEATURES == 44
+    assert len(global_features(PRIORITY)) == GLOBAL_FEATURES
+
+
 def test_heads_shapes() -> None:
     net = ForgePointerNet()
     s = net.encode_state(PRIORITY)

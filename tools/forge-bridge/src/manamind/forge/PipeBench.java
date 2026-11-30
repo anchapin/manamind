@@ -96,7 +96,14 @@ public class PipeBench {
                 + p.getAmountOfColor(MagicColor.COLORLESS);
     }
 
-    static String card(Card c) {
+    /** Per-card combat assignment state (schema v5), read off the Combat
+     *  object itself. Never calls Card.isAttacking/isBlocking, which NPE
+     *  outside combat; the Combat lookups are band-membership checks that
+     *  are false/empty for any card when combat is inactive. */
+    static String card(Card c, Combat combat) {
+        boolean atk = combat != null && combat.isAttacking(c);
+        boolean blk = combat != null && combat.isBlocking(c);
+        int blockcnt = atk ? combat.getBlockers(c).size() : 0;
         return "{\"name\":" + q(c.getName())
                 + ",\"type\":" + q(String.valueOf(c.getType()))
                 + ",\"cost\":" + q(String.valueOf(c.getManaCost()))
@@ -110,26 +117,31 @@ public class PipeBench {
                 + ",\"kw\":" + q(kws(c))
                 + ",\"dmg\":" + c.getDamage()
                 + ",\"p1p1\":" + c.getCounters(CounterEnumType.P1P1)
-                + ",\"m1m1\":" + c.getCounters(CounterEnumType.M1M1) + "}";
+                + ",\"m1m1\":" + c.getCounters(CounterEnumType.M1M1)
+                + ",\"atk\":" + atk
+                + ",\"blk\":" + blk
+                + ",\"blockcnt\":" + blockcnt + "}";
     }
 
-    static String cards(List<Card> cs) {
+    static String cards(List<Card> cs, Combat combat) {
         StringJoiner j = new StringJoiner(",", "[", "]");
-        for (Card c : cs) j.add(card(c));
+        for (Card c : cs) j.add(card(c, combat));
         return j.toString();
     }
 
-    static String view(Game g, Player me) {
+    static String view(Game g, Player me) { return view(g, me, g.getCombat()); }
+
+    static String view(Game g, Player me, Combat combat) {
         Player opp = me.getSingleOpponent();
         return "\"turn\":" + g.getPhaseHandler().getTurn()
                 + ",\"phase\":" + q(String.valueOf(g.getPhaseHandler().getPhase()))
                 + ",\"active\":" + (g.getPhaseHandler().getPlayerTurn() == me)
                 + ",\"life\":[" + me.getLife() + "," + opp.getLife() + "]"
                 + ",\"mana\":[" + pool(me) + "]"
-                + ",\"hand\":" + cards(new ArrayList<>(me.getCardsIn(ZoneType.Hand)))
+                + ",\"hand\":" + cards(new ArrayList<>(me.getCardsIn(ZoneType.Hand)), combat)
                 + ",\"opp_hand_size\":" + opp.getCardsIn(ZoneType.Hand).size()
-                + ",\"battlefield\":" + cards(new ArrayList<>(me.getCardsIn(ZoneType.Battlefield)))
-                + ",\"opp_battlefield\":" + cards(new ArrayList<>(opp.getCardsIn(ZoneType.Battlefield)))
+                + ",\"battlefield\":" + cards(new ArrayList<>(me.getCardsIn(ZoneType.Battlefield)), combat)
+                + ",\"opp_battlefield\":" + cards(new ArrayList<>(opp.getCardsIn(ZoneType.Battlefield)), combat)
                 + ",\"graveyard\":" + names(new ArrayList<>(me.getCardsIn(ZoneType.Graveyard)))
                 + ",\"opp_graveyard\":" + names(new ArrayList<>(opp.getCardsIn(ZoneType.Graveyard)))
                 + ",\"library\":[" + me.getCardsIn(ZoneType.Library).size() + ","
@@ -164,11 +176,12 @@ public class PipeBench {
                     } catch (RuntimeException e) { errors++; }
                 }
             } catch (RuntimeException e) { errors++; }
+            Combat combat = getGame().getCombat();
             StringJoiner opts = new StringJoiner(",", "[", "]");
             for (SpellAbility sa : legal)
                 opts.add("{\"text\":" + q(sa.getHostCard().getName() + " | " + sa.toString())
                         + ",\"land\":" + sa.isLandAbility() + ",\"spell\":" + sa.isSpell()
-                        + ",\"card\":" + card(sa.getHostCard()) + "}");
+                        + ",\"card\":" + card(sa.getHostCard(), combat) + "}");
             List<SpellAbility> aiPick = null;
             String ex = "";
             if (EXPERT) {
@@ -206,7 +219,7 @@ public class PipeBench {
                 for (int i = 0; i < can.size(); i++) if (combat.isAttacking(can.get(i))) ej.add(String.valueOf(i));
                 ex = ",\"expert\":" + ej;
             }
-            String r = ask("{\"t\":\"attack\"," + view(getGame(), attacker) + ",\"options\":" + cards(can) + ex + "}");
+            String r = ask("{\"t\":\"attack\"," + view(getGame(), attacker, combat) + ",\"options\":" + cards(can, combat) + ex + "}");
             if (isE(r)) { followed++; return; }
             if (EXPERT) for (Card c : new ArrayList<>(combat.getAttackers())) combat.removeFromCombat(c);
             for (String tok : r.split("\\s+")) {
@@ -241,8 +254,8 @@ public class PipeBench {
                         }
                 ex = ",\"expert\":" + ej;
             }
-            String r = ask("{\"t\":\"block\"," + view(getGame(), defender) + ",\"attackers\":" + cards(attackers)
-                    + ",\"blockers\":" + cards(blockers) + ex + "}");
+            String r = ask("{\"t\":\"block\"," + view(getGame(), defender, combat) + ",\"attackers\":" + cards(attackers, combat)
+                    + ",\"blockers\":" + cards(blockers, combat) + ex + "}");
             if (isE(r)) { followed++; return; }
             if (EXPERT) for (Card b : blockers) if (combat.isBlocking(b)) combat.removeFromCombat(b);
             List<Card> added = new ArrayList<>();
