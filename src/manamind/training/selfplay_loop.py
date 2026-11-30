@@ -241,6 +241,7 @@ def expert_score(
             "--out",
             str(out.resolve()),
         ]
+        cmd += schema_flags(args)
         try:
             runner(cmd, args.pn_dir)
         except subprocess.CalledProcessError:
@@ -282,6 +283,28 @@ def pool_snapshots(run_dir: Path, r: int, pool_max: int) -> List[Path]:
         if d not in pool:
             pool.append(d)
     return pool
+
+
+def schema_flags(args: argparse.Namespace) -> List[str]:
+    """Observation packing layout for the TS tools (#96).
+
+    Schema 3 is the legacy layout and every tool's built-in default, so
+    a default run produces unchanged command lines; 4 adds the feat1
+    features (keywords, damage, counters, mana pool).
+    """
+    return ["--schema", str(args.schema)] if args.schema != 3 else []
+
+
+def gate_schema_flags(args: argparse.Namespace) -> List[str]:
+    """Per-side packing layout for gate-forge.ts (#96)."""
+    if args.schema == 3:
+        return []
+    return [
+        "--candidate-schema",
+        str(args.schema),
+        "--baseline-schema",
+        str(args.schema),
+    ]
 
 
 def kl_flags(args: argparse.Namespace) -> List[str]:
@@ -424,7 +447,8 @@ def run_round(
         ]
         + decks
         + pick
-        + c_scale,
+        + c_scale
+        + schema_flags(args),
         pn,
     )
     if args.no_opp_history:
@@ -450,7 +474,8 @@ def run_round(
             + (["--expert-record", "both"] if args.expert_decisions else [])
             + decks
             + pick
-            + c_scale,
+            + c_scale
+            + schema_flags(args),
             pn,
         )
         if args.no_opp_history:
@@ -481,7 +506,8 @@ def run_round(
             ]
             + decks
             + pick
-            + c_scale,
+            + c_scale
+            + schema_flags(args),
             pn,
         )
     trainer(
@@ -533,7 +559,8 @@ def run_round(
             str(gate_path),
         ]
         + decks
-        + pick,
+        + pick
+        + gate_schema_flags(args),
         pn,
     )
     gate = json.loads(gate_path.read_text())
@@ -640,7 +667,8 @@ def run_fork_round(
             ]
             + decks
             + pick
-            + fork_c,
+            + fork_c
+            + schema_flags(args),
             pn,
         )
         if args.expert_games > 0:
@@ -673,7 +701,8 @@ def run_fork_round(
                 )
                 + decks
                 + pick
-                + fork_c,
+                + fork_c
+                + schema_flags(args),
                 pn,
             )
         trainer(
@@ -726,7 +755,8 @@ def run_fork_round(
                 str(gate_path),
             ]
             + decks
-            + pick,
+            + pick
+            + gate_schema_flags(args),
             pn,
         )
         gate = json.loads(gate_path.read_text())
@@ -849,6 +879,13 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--sims", type=int, default=16)
     ap.add_argument("--gate-games", type=int, default=200)
     ap.add_argument("--threshold", type=float, default=0.55)
+    ap.add_argument(
+        "--schema",
+        type=int,
+        default=3,
+        help="observation packing layout for the TS tools: 3 legacy, "
+        "4 = feat1 features (keywords, damage, counters, mana pool)",
+    )
     ap.add_argument("--epochs", type=int, default=2)
     ap.add_argument("--buffer-games", type=int, default=BUFFER_GAMES)
     ap.add_argument("--flat-rounds", type=int, default=3)
@@ -1082,6 +1119,8 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         raise SystemExit("--c-scale must be positive")
     if args.flat_rounds < 1:
         raise SystemExit("--flat-rounds must be positive")
+    if args.schema not in (3, 4):
+        raise SystemExit("--schema must be 3 or 4")
     for deck in (args.deck_a, args.deck_b):
         if deck is not None and not DECK_NAME.match(deck):
             raise SystemExit(f"bad deck name {deck!r}")

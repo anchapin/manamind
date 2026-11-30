@@ -926,3 +926,83 @@ def test_opponent_pool_args_validate() -> None:
         main(base + ["--opponent-pool-prob", "1.5"])
     with pytest.raises(SystemExit):
         main(base + ["--opponent-pool-max", "0"])
+
+
+def test_schema_reaches_every_script(tmp_path: Path) -> None:
+    fakes = Fakes([0.5])
+    run(
+        args(tmp_path, "--expert-games", "4", "--schema", "4"),
+        fakes.runner,
+        fakes.trainer,
+    )
+    plays = [c for c in fakes.cmds if "scripts/selfplay-forge.ts" in c]
+    assert len(plays) == 2
+    for cmd in plays:
+        assert cmd[cmd.index("--schema") + 1] == "4"
+    gates = [c for c in fakes.cmds if "scripts/gate-forge.ts" in c]
+    assert gates
+    for cmd in gates:
+        assert cmd[cmd.index("--candidate-schema") + 1] == "4"
+        assert cmd[cmd.index("--baseline-schema") + 1] == "4"
+
+
+def test_schema_reaches_the_anchor(tmp_path: Path) -> None:
+    fakes = Fakes([0.75], experts=[0.4, 0.4])
+    run(
+        args(tmp_path, "--anchor-games", "4", "--schema", "4"),
+        fakes.runner,
+        fakes.trainer,
+    )
+    yardsticks = [c for c in fakes.cmds if "scripts/yardstick-pn.ts" in c]
+    assert len(yardsticks) == 2
+    for cmd in yardsticks:
+        assert cmd[cmd.index("--schema") + 1] == "4"
+
+
+def test_schema_defaults_to_the_legacy_layout(tmp_path: Path) -> None:
+    fakes = Fakes([0.75], experts=[0.4, 0.4])
+    run(args(tmp_path, "--anchor-games", "4"), fakes.runner, fakes.trainer)
+    assert all("--schema" not in c for c in fakes.cmds)
+    assert all("--candidate-schema" not in c for c in fakes.cmds)
+
+
+def test_schema_reaches_the_fork_probes(tmp_path: Path) -> None:
+    fakes = Fakes([0.5, 0.45, 0.6, 0.7, 0.4])
+    run(
+        args(
+            tmp_path,
+            "--rounds",
+            "3",
+            "--flat-rounds",
+            "2",
+            "--fork-on-plateau",
+            "--fork-c-scales",
+            "0.25,0.5",
+            "--schema",
+            "4",
+        ),
+        fakes.runner,
+        fakes.trainer,
+    )
+    assert any("fork" in " ".join(c) for c in fakes.cmds)
+    for cmd in fakes.cmds:
+        if "scripts/gate-forge.ts" in cmd:
+            assert cmd[cmd.index("--candidate-schema") + 1] == "4"
+            assert cmd[cmd.index("--baseline-schema") + 1] == "4"
+        else:
+            assert cmd[cmd.index("--schema") + 1] == "4"
+
+
+@pytest.mark.parametrize("value", ["2", "5", "0"])
+def test_schema_must_be_3_or_4(tmp_path: Path, value: str) -> None:
+    with pytest.raises(SystemExit, match="--schema must be 3 or 4"):
+        main(
+            [
+                "--run-dir",
+                str(tmp_path),
+                "--pn-dir",
+                str(tmp_path),
+                "--schema",
+                value,
+            ]
+        )
