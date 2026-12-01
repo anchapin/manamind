@@ -959,6 +959,24 @@ def test_schema_reaches_the_anchor(tmp_path: Path) -> None:
         assert cmd[cmd.index("--schema") + 1] == "4"
 
 
+def test_schema_5_reaches_every_script(tmp_path: Path) -> None:
+    fakes = Fakes([0.5])
+    run(
+        args(tmp_path, "--expert-games", "4", "--schema", "5"),
+        fakes.runner,
+        fakes.trainer,
+    )
+    plays = [c for c in fakes.cmds if "scripts/selfplay-forge.ts" in c]
+    assert len(plays) == 2
+    for cmd in plays:
+        assert cmd[cmd.index("--schema") + 1] == "5"
+    gates = [c for c in fakes.cmds if "scripts/gate-forge.ts" in c]
+    assert gates
+    for cmd in gates:
+        assert cmd[cmd.index("--candidate-schema") + 1] == "5"
+        assert cmd[cmd.index("--baseline-schema") + 1] == "5"
+
+
 def test_schema_defaults_to_the_legacy_layout(tmp_path: Path) -> None:
     fakes = Fakes([0.75], experts=[0.4, 0.4])
     run(args(tmp_path, "--anchor-games", "4"), fakes.runner, fakes.trainer)
@@ -993,9 +1011,9 @@ def test_schema_reaches_the_fork_probes(tmp_path: Path) -> None:
             assert cmd[cmd.index("--schema") + 1] == "4"
 
 
-@pytest.mark.parametrize("value", ["2", "5", "0"])
-def test_schema_must_be_3_or_4(tmp_path: Path, value: str) -> None:
-    with pytest.raises(SystemExit, match="--schema must be 3 or 4"):
+@pytest.mark.parametrize("value", ["2", "0", "6"])
+def test_schema_must_be_3_4_or_5(tmp_path: Path, value: str) -> None:
+    with pytest.raises(SystemExit, match="--schema must be 3, 4 or 5"):
         main(
             [
                 "--run-dir",
