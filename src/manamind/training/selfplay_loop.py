@@ -88,7 +88,15 @@ import re
 import shutil
 import subprocess
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence
+from typing import (
+    Any,
+    Callable,
+    Dict,
+    List,
+    Optional,
+    Sequence,
+    Tuple,
+)
 
 import torch
 
@@ -213,6 +221,11 @@ def table(state: Dict[str, Any]) -> str:
     best = state.get("anchor_best")
     if best is not None:
         tail += f" Best champion Expert score {best:.3f}."
+    if state.get("gate_baseline"):
+        tail += (
+            f" Gate baseline: {state['gate_baseline']}"
+            f" (schema {state.get('gate_baseline_schema', 3)})."
+        )
     if state["stopped"]:
         tail += f" Stopped: {state['stopped']}."
     return "\n".join(rows) + tail + "\n"
@@ -295,16 +308,41 @@ def schema_flags(args: argparse.Namespace) -> List[str]:
     return ["--schema", str(args.schema)] if args.schema != 3 else []
 
 
-def gate_schema_flags(args: argparse.Namespace) -> List[str]:
-    """Per-side packing layout for gate-forge.ts (#96)."""
-    if args.schema == 3:
-        return []
-    return [
-        "--candidate-schema",
-        str(args.schema),
-        "--baseline-schema",
-        str(args.schema),
-    ]
+def gate_schema_flags(
+    args: argparse.Namespace, baseline_schema: Optional[int] = None
+) -> List[str]:
+    """Per-side packing layout for gate-forge.ts (#96).
+
+    Without an external gate baseline both sides share the run's schema,
+    the historical behavior. With one (#159) the baseline carries its own
+    schema, so a schema-5 line can gate against a schema-3 champion.
+    """
+    external = baseline_schema is not None
+    base = args.schema if not external else baseline_schema
+    flags: List[str] = []
+    if external or args.schema != 3:
+        flags += ["--candidate-schema", str(args.schema)]
+    if external or base != 3:
+        flags += ["--baseline-schema", str(base)]
+    return flags
+
+
+def gate_target(
+    args: argparse.Namespace, run_dir: Path, champ: Path
+) -> Tuple[Path, Optional[int]]:
+    """The checkpoint every gate plays against, plus its schema (#159).
+
+    With ``--gate-baseline`` set the gate measures each candidate against
+    an external checkpoint instead of the line's previous champion, so a
+    promotion means "beat the frozen champion", not "beat ourselves".
+    Relative paths resolve against the runs root (``run_dir``'s parent).
+    """
+    if not args.gate_baseline:
+        return champ, None
+    path = Path(args.gate_baseline)
+    if not path.is_absolute():
+        path = run_dir.parent / path
+    return path, args.gate_baseline_schema
 
 
 def kl_flags(args: argparse.Namespace) -> List[str]:
@@ -539,6 +577,7 @@ def run_round(
         + mix_flags(args)
     )
     gate_path = cand / "gate.json"
+    gate_base, gate_base_schema = gate_target(args, run_dir, champ)
     runner(
         tsx
         + [
@@ -546,7 +585,7 @@ def run_round(
             "--candidate",
             str(cand / "forge_pointer.onnx"),
             "--baseline",
-            str(champ / "forge_pointer.onnx"),
+            str(gate_base / "forge_pointer.onnx"),
             "--games",
             str(args.gate_games),
             "--seed",
@@ -560,7 +599,7 @@ def run_round(
         ]
         + decks
         + pick
-        + gate_schema_flags(args),
+        + gate_schema_flags(args, gate_base_schema),
         pn,
     )
     gate = json.loads(gate_path.read_text())
@@ -735,6 +774,7 @@ def run_fork_round(
             + mix_flags(args)
         )
         gate_path = cand / "gate.json"
+        gate_base, gate_base_schema = gate_target(args, run_dir, champ)
         runner(
             tsx
             + [
@@ -742,7 +782,7 @@ def run_fork_round(
                 "--candidate",
                 str(cand / "forge_pointer.onnx"),
                 "--baseline",
-                str(champ / "forge_pointer.onnx"),
+                str(gate_base / "forge_pointer.onnx"),
                 "--games",
                 str(args.gate_games),
                 "--seed",
@@ -756,7 +796,7 @@ def run_fork_round(
             ]
             + decks
             + pick
-            + gate_schema_flags(args),
+            + gate_schema_flags(args, gate_base_schema),
             pn,
         )
         gate = json.loads(gate_path.read_text())
@@ -828,6 +868,9 @@ def run(
         bootstrap(run_dir, args.init)
         state = new_state()
         save_state(run_dir, state)
+    if args.gate_baseline and not state.get("gate_baseline"):
+        state["gate_baseline"] = str(args.gate_baseline)
+        state["gate_baseline_schema"] = args.gate_baseline_schema
     if state["stopped"] and args.force:
         state["stopped"] = None
         state["flat"] = 0
@@ -879,6 +922,25 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--sims", type=int, default=16)
     ap.add_argument("--gate-games", type=int, default=200)
     ap.add_argument("--threshold", type=float, default=0.55)
+    ap.add_argument(
+        "--gate-baseline",
+        type=Path,
+        default=None,
+        help=(
+            "External checkpoint dir every gate plays against instead of"
+            " the line's previous champion; relative to the runs root"
+            " (#159)"
+        ),
+    )
+    ap.add_argument(
+        "--gate-baseline-schema",
+        type=int,
+        default=3,
+        help=(
+            "Observation schema of --gate-baseline: 3 legacy, 4 feat1,"
+            " 5 combat (#159)"
+        ),
+    )
     ap.add_argument(
         "--schema",
         type=int,
@@ -1122,6 +1184,8 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         raise SystemExit("--flat-rounds must be positive")
     if args.schema not in (3, 4, 5):
         raise SystemExit("--schema must be 3, 4 or 5")
+    if args.gate_baseline_schema not in (3, 4, 5):
+        raise SystemExit("--gate-baseline-schema must be 3, 4 or 5")
     for deck in (args.deck_a, args.deck_b):
         if deck is not None and not DECK_NAME.match(deck):
             raise SystemExit(f"bad deck name {deck!r}")
