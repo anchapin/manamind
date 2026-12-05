@@ -83,7 +83,7 @@ jobs:
           [[ -z "$INIT" || "$INIT" =~ ^[A-Za-z0-9._/-]+$ ]] || { echo "bad init"; exit 1; }
           [[ "$INIT" != *..* ]] || { echo "init must stay under ~/manamind-runs"; exit 1; }
           [[ "$ROUNDS" =~ ^[0-9]+$ && "$ROUNDS" -gt 0 ]] || { echo "bad rounds"; exit 1; }
-          [[ "$LOOP_ARGS" =~ ^[A-Za-z0-9.,=_\ -]+$ ]] || { echo "bad args"; exit 1; }
+          [[ "$LOOP_ARGS" =~ ^[A-Za-z0-9.,=_/\ -]+$ ]] || { echo "bad args"; exit 1; }
           [[ -z "$ISSUE" || "$ISSUE" =~ ^[0-9]+$ ]] || { echo "bad issue"; exit 1; }
 
       - uses: actions/setup-node@v4
