@@ -1024,3 +1024,63 @@ def test_schema_must_be_3_4_or_5(tmp_path: Path, value: str) -> None:
                 value,
             ]
         )
+
+
+def test_gate_baseline_replaces_the_gate_target(tmp_path: Path) -> None:
+    fakes = Fakes([0.75, 0.4])
+    run(
+        args(
+            tmp_path,
+            "--rounds",
+            "2",
+            "--schema",
+            "5",
+            "--gate-baseline",
+            "cd96/rounds/0001",
+            "--gate-baseline-schema",
+            "3",
+        ),
+        fakes.runner,
+        fakes.trainer,
+    )
+    gates = [c for c in fakes.cmds if "scripts/gate-forge.ts" in c]
+    assert len(gates) == 2
+    for cmd in gates:
+        assert cmd[cmd.index("--baseline") + 1] == str(
+            tmp_path / "cd96/rounds/0001/forge_pointer.onnx"
+        )
+        assert cmd[cmd.index("--candidate-schema") + 1] == "5"
+        assert cmd[cmd.index("--baseline-schema") + 1] == "3"
+    state = json.loads((tmp_path / "run" / "loop.json").read_text())
+    assert state["gate_baseline"] == "cd96/rounds/0001"
+    assert state["gate_baseline_schema"] == 3
+    assert "cd96/rounds/0001" in (tmp_path / "run" / "loop.md").read_text()
+
+
+def test_gate_baseline_defaults_to_the_line_champion(tmp_path: Path) -> None:
+    fakes = Fakes([0.75, 0.4])
+    run(args(tmp_path, "--rounds", "2"), fakes.runner, fakes.trainer)
+    gates = [c for c in fakes.cmds if "scripts/gate-forge.ts" in c]
+    assert gates[0][gates[0].index("--baseline") + 1].endswith(
+        "rounds/0000/forge_pointer.onnx"
+    )
+    assert gates[1][gates[1].index("--baseline") + 1].endswith(
+        "rounds/0001/forge_pointer.onnx"
+    )
+    assert all("--candidate-schema" not in c for c in gates)
+
+
+def test_gate_baseline_schema_is_validated() -> None:
+    with pytest.raises(SystemExit):
+        main(
+            [
+                "--run-dir",
+                "x",
+                "--pn-dir",
+                "y",
+                "--gate-baseline",
+                "cd96/rounds/0001",
+                "--gate-baseline-schema",
+                "6",
+            ]
+        )
