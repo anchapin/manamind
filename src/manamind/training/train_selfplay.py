@@ -264,6 +264,28 @@ def sample_source(decision: Dict[str, Any]) -> str:
     return str(decision.get("source", "net"))
 
 
+def apply_seat_weight(
+    weights: Optional[List[float]],
+    samples: Sequence[Tuple[Dict[str, Any], float]],
+    seat_weight_red: float,
+    seat_weight_green: float,
+) -> Optional[List[float]]:
+    """Scale training weights by the deciding deck (per-seat weighting, #96).
+
+    Each decision carries its deck identity (``deck``, manamind #96), so
+    red-deck rows and green-deck rows scale independently; rows without a
+    deck keep factor 1.0. With both factors at 1.0 (the default) the
+    weights pass through unchanged, so the lever is off by default.
+    """
+    if seat_weight_red == 1.0 and seat_weight_green == 1.0:
+        return weights
+    table = {"red": seat_weight_red, "green": seat_weight_green}
+    factors = [table.get(str(d.get("deck") or ""), 1.0) for d, _ in samples]
+    if weights is None:
+        return factors
+    return [w * f for w, f in zip(weights, factors)]
+
+
 def mix_expert_rows(
     samples: List[Tuple[Dict[str, Any], float]],
     frac: float,
@@ -784,6 +806,10 @@ def run(args: argparse.Namespace) -> Dict[str, Any]:
             " mid-training; --expert-mix-frac inserts rows and would"
             " misalign it; set one"
         )
+    if min(args.seat_weight_red, args.seat_weight_green) < 0:
+        raise ValueError(
+            "--seat-weight-red/--seat-weight-green must be non-negative"
+        )
     if args.value_td_refresh > 0 and args.value_source == "search":
         raise ValueError(
             "--value-td-refresh rebuilds targets from recorded outcomes;"
@@ -828,6 +854,9 @@ def run(args: argparse.Namespace) -> Dict[str, Any]:
         weights = base + [base[i] for i in mix_fill]
     weights = apply_expert_weight(
         weights, train_samples, args.expert_policy_weight
+    )
+    weights = apply_seat_weight(
+        weights, train_samples, args.seat_weight_red, args.seat_weight_green
     )
     blended = blend_value_targets(net, train_samples, args.value_target_blend)
     value_blend_meta: Dict[str, Any] = {}
@@ -899,6 +928,8 @@ def run(args: argparse.Namespace) -> Dict[str, Any]:
         "kl_weighted": args.kl_weighted,
         "kl_eps": args.kl_eps if args.kl_weighted else None,
         "expert_policy_weight": args.expert_policy_weight,
+        "seat_weight_red": args.seat_weight_red,
+        "seat_weight_green": args.seat_weight_green,
         **mix_meta,
         **value_source_meta,
         **value_nstep_meta,
@@ -1088,6 +1119,20 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         default=0.01,
         help="eps floor in the KL weighting (with --kl-weighted)",
+    )
+    ap.add_argument(
+        "--seat-weight-red",
+        type=float,
+        default=1.0,
+        help="training-weight multiplier for red-deck ('deck'=='red') rows "
+        "(per-seat weighting, manamind#96); 1.0 disables",
+    )
+    ap.add_argument(
+        "--seat-weight-green",
+        type=float,
+        default=1.0,
+        help="training-weight multiplier for green-deck ('deck'=='green') "
+        "rows (per-seat weighting, manamind#96); 1.0 disables",
     )
     ap.add_argument(
         "--expert-policy-weight",
