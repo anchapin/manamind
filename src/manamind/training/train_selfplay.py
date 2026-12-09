@@ -280,7 +280,7 @@ def apply_seat_weight(
     if seat_weight_red == 1.0 and seat_weight_green == 1.0:
         return weights
     table = {"red": seat_weight_red, "green": seat_weight_green}
-    factors = [table.get(d.get("deck"), 1.0) for d, _ in samples]
+    factors = [table.get(str(d.get("deck") or ""), 1.0) for d, _ in samples]
     if weights is None:
         return factors
     return [w * f for w, f in zip(weights, factors)]
