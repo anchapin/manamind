@@ -779,7 +779,7 @@ def run_fork_round(
             + (["--flush-value-head"] if args.fork_flush_value_head else [])
             + kl_flags(args)
             + expert_weight_flags(args)
-        + seat_weight_flags(args)
+            + seat_weight_flags(args)
             + imitation_flags(args)
             + imitation_lr_flags(args)
             + value_coef_flags(args)
