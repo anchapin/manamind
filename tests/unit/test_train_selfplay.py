@@ -15,6 +15,7 @@ from manamind.models.forge_pointer import (
 )
 from manamind.training.train_selfplay import (
     apply_expert_weight,
+    apply_seat_weight,
     blend_value_targets,
     build_parser,
     carve_holdout,
@@ -421,6 +422,29 @@ def test_train_epochs_weighted_resamples_and_rejects_mismatch() -> None:
 def test_sample_source_defaults_to_net() -> None:
     assert sample_source({"source": "expert"}) == "expert"
     assert sample_source({}) == "net"
+
+
+def test_apply_seat_weight_scales_deck_rows() -> None:
+    samples = [
+        ({"deck": "red"}, 1.0),
+        ({"deck": "green"}, -1.0),
+        ({}, 0.0),
+    ]
+    assert apply_seat_weight(None, samples, 1.0, 1.0) is None
+    assert apply_seat_weight(None, samples, 2.0, 1.0) == [2.0, 1.0, 1.0]
+    assert apply_seat_weight(None, samples, 1.0, 3.0) == [1.0, 3.0, 1.0]
+    assert apply_seat_weight([3.0, 3.0, 3.0], samples, 0.5, 1.0) == [
+        1.5,
+        3.0,
+        3.0,
+    ]
+
+
+def test_apply_seat_weight_passes_through_at_defaults() -> None:
+    samples = [({"deck": "green"}, 1.0), ({}, 0.0)]
+    weights = [1.0, 2.0]
+    assert apply_seat_weight(None, samples, 1.0, 1.0) is None
+    assert apply_seat_weight(weights, samples, 1.0, 1.0) is weights
 
 
 def test_apply_expert_weight_scales_expert_samples() -> None:

@@ -361,6 +361,21 @@ def expert_weight_flags(args: argparse.Namespace) -> List[str]:
     return ["--expert-policy-weight", str(args.expert_policy_weight)]
 
 
+def seat_weight_flags(args: argparse.Namespace) -> List[str]:
+    """Forward per-seat training weights to train_selfplay (#96).
+
+    Weighting keys off each decision's recorded deck identity (``deck``);
+    the red/green flags only bite on the red/green deck matchup, which
+    ``run`` validates.
+    """
+    flags: List[str] = []
+    if args.seat_weight_red != 1.0:
+        flags += ["--seat-weight-red", str(args.seat_weight_red)]
+    if args.seat_weight_green != 1.0:
+        flags += ["--seat-weight-green", str(args.seat_weight_green)]
+    return flags
+
+
 def mix_flags(args: argparse.Namespace) -> List[str]:
     """Forward --expert-mix-frac to train_selfplay (#96)."""
     if args.expert_mix_frac <= 0:
@@ -566,6 +581,7 @@ def run_round(
         ]
         + kl_flags(args)
         + expert_weight_flags(args)
+        + seat_weight_flags(args)
         + imitation_flags(args)
         + imitation_lr_flags(args)
         + value_coef_flags(args)
@@ -763,6 +779,7 @@ def run_fork_round(
             + (["--flush-value-head"] if args.fork_flush_value_head else [])
             + kl_flags(args)
             + expert_weight_flags(args)
+        + seat_weight_flags(args)
             + imitation_flags(args)
             + imitation_lr_flags(args)
             + value_coef_flags(args)
@@ -871,6 +888,20 @@ def run(
     if args.gate_baseline and not state.get("gate_baseline"):
         state["gate_baseline"] = str(args.gate_baseline)
         state["gate_baseline_schema"] = args.gate_baseline_schema
+
+    if args.seat_weight_red != 1.0 or args.seat_weight_green != 1.0:
+        decks = {
+            str(d).strip().lower() for d in (args.deck_a, args.deck_b) if d
+        }
+        if decks != {"red", "green"}:
+            raise SystemExit(
+                "--seat-weight-red/--seat-weight-green key off recorded"
+                " deck identity, so they need --deck-a red --deck-b green"
+            )
+        if min(args.seat_weight_red, args.seat_weight_green) < 0:
+            raise SystemExit(
+                "--seat-weight-red/--seat-weight-green must be non-negative"
+            )
     if state["stopped"] and args.force:
         state["stopped"] = None
         state["flat"] = 0
@@ -957,6 +988,22 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="also record the Expert AI's decisions in Expert games "
         "(passes --expert-record both; manamind#96)",
+    )
+    ap.add_argument(
+        "--seat-weight-red",
+        type=float,
+        default=1.0,
+        help="forward per-seat weighting to train_selfplay: training-weight "
+        "multiplier for red-deck rows (per-seat lever, manamind#96); "
+        "1.0 disables",
+    )
+    ap.add_argument(
+        "--seat-weight-green",
+        type=float,
+        default=1.0,
+        help="forward per-seat weighting to train_selfplay: training-weight "
+        "multiplier for green-deck rows (per-seat lever, manamind#96); "
+        "1.0 disables",
     )
     ap.add_argument(
         "--expert-policy-weight",

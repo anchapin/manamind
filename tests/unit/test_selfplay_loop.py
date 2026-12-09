@@ -12,6 +12,7 @@ from manamind.training.selfplay_loop import (
     elo_diff,
     main,
     run,
+    seat_weight_flags,
     table,
 )
 
@@ -1084,3 +1085,46 @@ def test_gate_baseline_schema_is_validated() -> None:
                 "6",
             ]
         )
+
+
+def test_seat_weight_flags_forward_and_default_off(tmp_path: Path) -> None:
+    args = build_parser().parse_args(
+        [
+            "--run-dir",
+            str(tmp_path),
+            "--pn-dir",
+            str(tmp_path),
+            "--deck-a",
+            "red",
+            "--deck-b",
+            "green",
+            "--seat-weight-green",
+            "2.0",
+        ]
+    )
+    assert seat_weight_flags(args) == ["--seat-weight-green", "2.0"]
+    defaults = build_parser().parse_args(
+        ["--run-dir", str(tmp_path), "--pn-dir", str(tmp_path)]
+    )
+    assert seat_weight_flags(defaults) == []
+
+
+def test_seat_weight_flags_reject_decks_without_red_green(
+    tmp_path: Path,
+) -> None:
+    args = build_parser().parse_args(
+        [
+            "--run-dir",
+            str(tmp_path),
+            "--pn-dir",
+            str(tmp_path),
+            "--deck-a",
+            "blue",
+            "--deck-b",
+            "white",
+            "--seat-weight-green",
+            "2.0",
+        ]
+    )
+    with pytest.raises(SystemExit):
+        run(args, runner=Fakes([]), trainer=lambda argv: {})
