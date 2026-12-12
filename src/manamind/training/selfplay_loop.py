@@ -423,7 +423,8 @@ def run_gate(
             + gate_schema_flags(args, gate_base_schema),
             pn,
         )
-        return json.loads(gate_path.read_text())
+        gate: Dict[str, Any] = json.loads(gate_path.read_text())
+        return gate
     if args.gate_games < len(pairs):
         raise SystemExit(
             f"--gate-games {args.gate_games} is below the {len(pairs)} "
