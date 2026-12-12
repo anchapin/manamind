@@ -1128,3 +1128,103 @@ def test_seat_weight_flags_reject_decks_without_red_green(
     )
     with pytest.raises(SystemExit):
         run(args, runner=Fakes([]), trainer=lambda argv: {})
+
+
+def test_parse_gate_pairs_forms_and_errors() -> None:
+    from manamind.training.selfplay_loop import parse_gate_pairs
+
+    assert parse_gate_pairs("") == []
+    assert parse_gate_pairs("  ") == []
+    assert parse_gate_pairs("red/green") == [("red", "green")]
+    assert parse_gate_pairs("red/green,white/blue") == [
+        ("red", "green"),
+        ("white", "blue"),
+    ]
+    with pytest.raises(SystemExit):
+        parse_gate_pairs("red")
+    with pytest.raises(SystemExit):
+        parse_gate_pairs("red/green/blue")
+
+
+def test_multi_pair_gate_pools_and_promotes(tmp_path: Path) -> None:
+    # 20 gate games over two pairs: 10 each; pooled 0.55 hits the bar.
+    fakes = Fakes([0.8, 0.3])
+    state = run(
+        args(
+            tmp_path,
+            "--deck-a",
+            "red",
+            "--deck-b",
+            "green",
+            "--gate-pairs",
+            "red/green,white/blue",
+        ),
+        fakes.runner,
+        fakes.trainer,
+    )
+    gate_cmds = [c for c in fakes.cmds if "scripts/gate-forge.ts" in c]
+    assert len(gate_cmds) == 2
+    assert [c[c.index("--games") + 1] for c in gate_cmds] == ["10", "10"]
+    assert [c[c.index("--deck-a") + 1] for c in gate_cmds] == ["red", "white"]
+    assert [c[c.index("--deck-b") + 1] for c in gate_cmds] == ["green", "blue"]
+    assert [c[c.index("--seed") + 1] for c in gate_cmds] == [
+        "1000001",
+        "1000011",
+    ]
+    # The training self-play still uses --deck-a/--deck-b, one pair.
+    sp = [
+        c
+        for c in fakes.cmds
+        if "gate-forge" not in "".join(c) and "--deck-a" in c
+    ]
+    assert len(sp) == 1
+    assert sp[0][sp[0].index("--deck-a") + 1] == "red"
+    gate = json.loads((tmp_path / "run/rounds/0001/gate.json").read_text())
+    assert gate["games"] == 20 and gate["score"] == pytest.approx(0.55)
+    assert gate["promote"] is True
+    assert state["champion"] == "rounds/0001"
+    assert state["history"][0]["gate_pairs"][0]["pair"] == "red/green"
+    assert (
+        "Pooled gate pairs: red/green,white/blue."
+        in (tmp_path / "run/loop.md").read_text()
+    )
+
+
+def test_multi_pair_gate_splits_remainder_to_early_pairs(
+    tmp_path: Path,
+) -> None:
+    fakes = Fakes([1.0, 0.0, 0.5])
+    state = run(
+        args(tmp_path, "--gate-games", "10", "--gate-pairs", "a/b,c/d,e/f"),
+        fakes.runner,
+        fakes.trainer,
+    )
+    gate_cmds = [c for c in fakes.cmds if "scripts/gate-forge.ts" in c]
+    assert [c[c.index("--games") + 1] for c in gate_cmds] == ["4", "3", "3"]
+    gate = json.loads((tmp_path / "run/rounds/0001/gate.json").read_text())
+    assert gate["games"] == 10
+    # pooled (4 + 0 + 1.5) / 10 = 0.55 -> promote
+    assert gate["promote"] is True
+    assert state["champion"] == "rounds/0001"
+
+
+def test_multi_pair_gate_needs_games_for_every_pair(tmp_path: Path) -> None:
+    fakes = Fakes([])
+    with pytest.raises(SystemExit):
+        run(
+            args(tmp_path, "--gate-games", "1", "--gate-pairs", "a/b,c/d"),
+            fakes.runner,
+            fakes.trainer,
+        )
+
+
+def test_default_gate_without_pairs_is_unchanged(tmp_path: Path) -> None:
+    fakes = Fakes([0.4])
+    run(args(tmp_path, "--rounds", "1"), fakes.runner, fakes.trainer)
+    gate_cmds = [c for c in fakes.cmds if "scripts/gate-forge.ts" in c]
+    assert len(gate_cmds) == 1
+    assert gate_cmds[0][gate_cmds[0].index("--games") + 1] == "20"
+    assert "--deck-a" not in gate_cmds[0]
+    assert "--gate-pairs" not in gate_cmds[0]
+    gate = json.loads((tmp_path / "run/rounds/0001/gate.json").read_text())
+    assert "pairs" not in gate

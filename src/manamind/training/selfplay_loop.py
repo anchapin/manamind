@@ -226,6 +226,8 @@ def table(state: Dict[str, Any]) -> str:
             f" Gate baseline: {state['gate_baseline']}"
             f" (schema {state.get('gate_baseline_schema', 3)})."
         )
+    if state.get("gate_pairs"):
+        tail += f" Pooled gate pairs: {state['gate_pairs']}."
     if state["stopped"]:
         tail += f" Stopped: {state['stopped']}."
     return "\n".join(rows) + tail + "\n"
@@ -343,6 +345,152 @@ def gate_target(
     if not path.is_absolute():
         path = run_dir.parent / path
     return path, args.gate_baseline_schema
+
+
+def parse_gate_pairs(spec: str) -> List[Tuple[str, str]]:
+    """Parse ``--gate-pairs`` (#159 phase 2): comma-separated deck pairs,
+    a slash between the two decks of one pair (the loop-args validator
+    allows commas and slashes). An empty spec means the single
+    ``--deck-a``/``--deck-b`` gate, unchanged."""
+    if not spec.strip():
+        return []
+    pairs: List[Tuple[str, str]] = []
+    for chunk in spec.split(","):
+        parts = [part.strip().lower() for part in chunk.split("/")]
+        if len(parts) != 2 or not all(parts):
+            raise SystemExit(
+                f"--gate-pairs needs 'deckA/deckB' pairs, got {chunk!r}"
+            )
+        pairs.append((parts[0], parts[1]))
+    return pairs
+
+
+def wilson_ci(score: float, n: int) -> List[float]:
+    """Wilson 95% interval, mirroring pn's forge-gate.ts gateSummary."""
+    if n <= 0:
+        return [0.0, 0.0]
+    z = 1.96
+    d = 1.0 + (z * z) / n
+    c = (score + (z * z) / (2 * n)) / d
+    h = (z * math.sqrt((score * (1 - score)) / n + (z * z) / (4 * n * n))) / d
+    return [round(max(c - h, 0.0), 3), round(min(c + h, 1.0), 3)]
+
+
+def run_gate(
+    args: argparse.Namespace,
+    cand: Path,
+    r: int,
+    gate_base: Path,
+    gate_base_schema: Optional[int],
+    tsx: List[str],
+    pn: Path,
+    runner: Callable[..., None],
+    decks: List[str],
+    pick: List[str],
+) -> Dict[str, Any]:
+    """One round's gate (#159 phase 2). Without ``--gate-pairs`` this is
+    today's single-pair ``gate-forge.ts`` call, unchanged. With it, the
+    round's ``--gate-games`` split evenly across the pairs and the pooled
+    win rate (draws half) gates the candidate against the same target, so
+    a promotion means the champion was beaten across matchups, not on one
+    seat-skewed read. The pooled result lands in ``cand/gate.json`` with
+    the same shape the rest of the loop reads; per-pair reads stay in
+    ``cand/gate_rNNNN_<a>__<b>.json``."""
+    pairs = parse_gate_pairs(args.gate_pairs)
+    if not pairs:
+        gate_path = cand / "gate.json"
+        runner(
+            tsx
+            + [
+                "scripts/gate-forge.ts",
+                "--candidate",
+                str(cand / "forge_pointer.onnx"),
+                "--baseline",
+                str(gate_base / "forge_pointer.onnx"),
+                "--games",
+                str(args.gate_games),
+                "--seed",
+                str(GATE_SEED_BASE + (r - 1) * args.gate_games + 1),
+                "--sims",
+                str(args.sims),
+                "--threshold",
+                str(args.threshold),
+                "--out",
+                str(gate_path),
+            ]
+            + decks
+            + pick
+            + gate_schema_flags(args, gate_base_schema),
+            pn,
+        )
+        gate: Dict[str, Any] = json.loads(gate_path.read_text())
+        return gate
+    if args.gate_games < len(pairs):
+        raise SystemExit(
+            f"--gate-games {args.gate_games} is below the {len(pairs)} "
+            "gate pairs"
+        )
+    per, rem = divmod(args.gate_games, len(pairs))
+    shares = [per + (1 if i < rem else 0) for i in range(len(pairs))]
+    wins = losses = draws = 0
+    detail: List[Dict[str, Any]] = []
+    offset = 0
+    for (a, b), games_i in zip(pairs, shares):
+        gate_path = cand / f"gate_r{r:04d}_{a}__{b}.json"
+        runner(
+            tsx
+            + [
+                "scripts/gate-forge.ts",
+                "--candidate",
+                str(cand / "forge_pointer.onnx"),
+                "--baseline",
+                str(gate_base / "forge_pointer.onnx"),
+                "--games",
+                str(games_i),
+                "--seed",
+                str(GATE_SEED_BASE + (r - 1) * args.gate_games + offset + 1),
+                "--sims",
+                str(args.sims),
+                "--threshold",
+                str(args.threshold),
+                "--out",
+                str(gate_path),
+                "--deck-a",
+                a,
+                "--deck-b",
+                b,
+            ]
+            + pick
+            + gate_schema_flags(args, gate_base_schema),
+            pn,
+        )
+        read = json.loads(gate_path.read_text())
+        wins += read.get("wins", 0)
+        losses += read.get("losses", 0)
+        draws += read.get("draws", 0)
+        detail.append(
+            {
+                "pair": f"{a}/{b}",
+                "games": read.get("games", games_i),
+                "score": read.get("score"),
+            }
+        )
+        offset += games_i
+    total = wins + losses + draws
+    score = round((wins + draws / 2) / total, 4) if total else 0.0
+    pooled = {
+        "games": total,
+        "wins": wins,
+        "losses": losses,
+        "draws": draws,
+        "score": score,
+        "ci95": wilson_ci(score, total),
+        "threshold": args.threshold,
+        "promote": total > 0 and score >= args.threshold,
+        "pairs": detail,
+    }
+    (cand / "gate.json").write_text(json.dumps(pooled, indent=2))
+    return pooled
 
 
 def kl_flags(args: argparse.Namespace) -> List[str]:
@@ -592,33 +740,19 @@ def run_round(
         + matchup_flags(args)
         + mix_flags(args)
     )
-    gate_path = cand / "gate.json"
     gate_base, gate_base_schema = gate_target(args, run_dir, champ)
-    runner(
-        tsx
-        + [
-            "scripts/gate-forge.ts",
-            "--candidate",
-            str(cand / "forge_pointer.onnx"),
-            "--baseline",
-            str(gate_base / "forge_pointer.onnx"),
-            "--games",
-            str(args.gate_games),
-            "--seed",
-            str(GATE_SEED_BASE + (r - 1) * args.gate_games + 1),
-            "--sims",
-            str(args.sims),
-            "--threshold",
-            str(args.threshold),
-            "--out",
-            str(gate_path),
-        ]
-        + decks
-        + pick
-        + gate_schema_flags(args, gate_base_schema),
+    gate = run_gate(
+        args,
+        cand,
+        r,
+        gate_base,
+        gate_base_schema,
+        tsx,
         pn,
+        runner,
+        decks,
+        pick,
     )
-    gate = json.loads(gate_path.read_text())
     promote = bool(gate["promote"])
     expert: Optional[float] = None
     vetoed = False
@@ -657,6 +791,8 @@ def run_round(
             "pool_games": pool_games,
         }
     )
+    if gate.get("pairs"):
+        state["history"][-1]["gate_pairs"] = gate["pairs"]
     if args.anchor_games > 0:
         state["history"][-1]["expert"] = expert
         state["history"][-1]["vetoed"] = vetoed
@@ -888,6 +1024,8 @@ def run(
     if args.gate_baseline and not state.get("gate_baseline"):
         state["gate_baseline"] = str(args.gate_baseline)
         state["gate_baseline_schema"] = args.gate_baseline_schema
+    if args.gate_pairs and not state.get("gate_pairs"):
+        state["gate_pairs"] = args.gate_pairs
 
     if args.seat_weight_red != 1.0 or args.seat_weight_green != 1.0:
         decks = {
@@ -953,6 +1091,12 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--sims", type=int, default=16)
     ap.add_argument("--gate-games", type=int, default=200)
     ap.add_argument("--threshold", type=float, default=0.55)
+    ap.add_argument(
+        "--gate-pairs",
+        default="",
+        help="comma-separated deckA/deckB pairs pooling each round's gate "
+        "(#159 phase 2); default: the single --deck-a/--deck-b pair",
+    )
     ap.add_argument(
         "--gate-baseline",
         type=Path,
