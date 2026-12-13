@@ -100,6 +100,11 @@ def _matchup_value(
     route = cast(torch.Tensor, net.value_route)
     idx = route[a["own_deck"].long() * DECK_BUCKETS + a["opp_deck"].long()]
     heads = [cast(Any, h) for h in net.matchup_value_heads] + [net.value_head]
+    # index_select rejects negative indices, so pairings outside the
+    # configured decks (route row -1) must be remapped to the shared base
+    # head's row before the gather; the torch-side value path falls back
+    # the same way.
+    idx = torch.where(idx < 0, torch.full_like(idx, len(heads) - 1), idx)
     w1 = torch.stack([h[0].weight for h in heads])
     b1 = torch.stack([h[0].bias for h in heads])
     w2 = torch.stack([h[2].weight for h in heads])
@@ -411,7 +416,19 @@ def torch_reference(net: ForgePointerNet, d: Decision) -> Dict[str, Any]:
         t = d.get("t")
         empty = np.zeros(0, np.float32)
         out: Dict[str, Any] = {
-            "value": float(net.value(state)),
+            "value": float(
+                net.value(
+                    state,
+                    own_bucket=(
+                        deck_bucket(str(d["deck"])) if d.get("deck") else None
+                    ),
+                    opp_bucket=(
+                        deck_bucket(str(d["opp_deck"]))
+                        if d.get("opp_deck")
+                        else None
+                    ),
+                )
+            ),
             "priority": net.priority_logits(state, []).numpy(),
             "attack": empty,
             "block": np.zeros((0, 1), np.float32),

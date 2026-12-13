@@ -54,6 +54,28 @@ def test_empty_zones_and_lists_match(tmp_path: Path) -> None:
     assert fo.max_abs_diff(net, model, decisions) < TOL
 
 
+def test_matchup_export_falls_back_outside_configured_decks(
+    tmp_path: Path,
+) -> None:
+    """A pairing outside the configured decks uses the shared value head.
+
+    Regression: the export trace sample decks (``red``/``green``) are not
+    the run's configured matchup decks, so the route row was -1 and the
+    gather crashed with ``IndexError: index out of range in self``.
+    """
+    torch.manual_seed(0)
+    net = ForgePointerNet(
+        matchup_decks=["red-aggro-gate", "green-ramp-gate"]
+    ).eval()
+    model = fo.export(net, tmp_path)
+    configured = dict(
+        PRIORITY, deck="red-aggro-gate", opp_deck="green-ramp-gate"
+    )
+    outside = dict(PRIORITY, deck="red", opp_deck="green")
+    no_deck = dict(PRIORITY)
+    assert fo.max_abs_diff(net, model, [configured, outside, no_deck]) < TOL
+
+
 def test_sizes_other_than_the_trace_sample(tmp_path: Path) -> None:
     net = _net()
     model = fo.export(net, tmp_path)
