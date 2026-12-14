@@ -1,0 +1,77 @@
+# Decision-agreement eval: score hand-logged expert states (LegenVD
+# landfall video) against a checkpoint's greedy picks. Manual dispatch only.
+name: Decision agreement eval
+
+on:
+  workflow_dispatch:
+    inputs:
+      ckpt:
+        description: "Model path under ~/manamind-runs (e.g. selfplay_rg2614_cd96/rounds/0001/forge_pointer.onnx)"
+        required: true
+        default: "selfplay_rg2614_cd96/rounds/0001/forge_pointer.onnx"
+      pn_ref:
+        description: "planar-nexus ref carrying the scorer + fixtures"
+        required: true
+        default: "main"
+      fixtures:
+        description: "Fixture path inside planar-nexus"
+        required: true
+        default: "scripts/data/decision-eval/legenvd_states.json"
+      schema:
+        description: "Packing schema version"
+        required: true
+        default: "3"
+
+permissions:
+  contents: read
+
+jobs:
+  eval:
+    runs-on:
+      group: home-pc-verify-champion
+    timeout-minutes: 30
+    env:
+      CKPT: ${{ github.event.inputs.ckpt }}
+      PN_REF: ${{ github.event.inputs.pn_ref }}
+      FIXTURES: ${{ github.event.inputs.fixtures }}
+      SCHEMA: ${{ github.event.inputs.schema }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: anchapin/planar-nexus
+          ref: ${{ github.event.inputs.pn_ref }}
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: package-lock.json
+
+      - name: Validate inputs
+        run: |
+          [[ "$CKPT" =~ ^[A-Za-z0-9._/-]+\.onnx$ ]] || { echo "bad ckpt: $CKPT"; exit 1; }
+          [[ "$CKPT" != *..* ]] || { echo "ckpt must stay under ~/manamind-runs"; exit 1; }
+          [ -f "$HOME/manamind-runs/$CKPT" ] || { echo "no model at $HOME/manamind-runs/$CKPT"; exit 1; }
+          [ -f "$FIXTURES" ] || { echo "no fixtures at $FIXTURES"; exit 1; }
+          [[ "$SCHEMA" =~ ^[0-9]+$ ]] || { echo "bad schema: $SCHEMA"; exit 1; }
+
+      - name: Dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Parity self-test
+        run: npx tsx scripts/decision-agreement.ts --self-test
+
+      - name: Score logged states
+        run: |
+          mkdir -p results
+          npx tsx scripts/decision-agreement.ts \
+            --fixtures "$FIXTURES" \
+            --model "$HOME/manamind-runs/$CKPT" \
+            --schema "$SCHEMA" \
+            --out results/agreement.json | tee results/agreement.log
+
+      - name: Upload results
+        uses: actions/upload-artifact@v4
+        with:
+          name: decision-eval-${{ github.run_id }}
+          path: results/
