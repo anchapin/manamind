@@ -733,6 +733,7 @@ def imitation_loss(
     steps: Sequence[ImitateOutput],
     returns: Sequence[float],
     value_coef: float = 0.5,
+    weights: Optional[Sequence[float]] = None,
 ) -> Tuple[torch.Tensor, Dict[str, float]]:
     """Behaviour-cloning loss on Forge AI's choices (#79).
 
@@ -740,18 +741,33 @@ def imitation_loss(
     labelled decisions that had more than one legal reply. Value term: MSE
     against the per-decision return of the game Forge AI played, so the
     value head also starts out calibrated.
+
+    ``weights`` carries one weight per step (margin-reweighted BC, #96):
+    the policy term becomes the weighted mean over the used rows, so an
+    upweighted row pulls the policy harder toward that expert choice.
+    All-ones weights reduce exactly to the unweighted mean; the value
+    term and ``bc_acc`` are never weighted.
     """
     if not steps:
         raise ValueError("no steps to learn from")
     if len(returns) != len(steps):
         raise ValueError("need one return per step")
+    if weights is None:
+        w_seq: List[float] = [1.0] * len(steps)
+    else:
+        if len(weights) != len(steps):
+            raise ValueError("need one weight per step")
+        w_seq = [float(w) for w in weights]
     val = torch.stack([s.value for s in steps])
     ret = val.new_tensor(list(returns))
     value = F.mse_loss(val, ret)
-    used = [s for s in steps if s.labelled and s.choice]
+    used = [(s, w) for s, w in zip(steps, w_seq) if s.labelled and s.choice]
     if used:
-        nll = -torch.stack([s.log_prob for s in used]).mean()
-        acc = sum(s.agree for s in used) / len(used)
+        ws = torch.stack([step.log_prob.new_tensor(w) for step, w in used])
+        nll = (
+            -(ws * torch.stack([s.log_prob for s, _ in used])).sum() / ws.sum()
+        )
+        acc = sum(s.agree for s, _ in used) / len(used)
     else:
         nll = value.new_zeros(())
         acc = 0.0

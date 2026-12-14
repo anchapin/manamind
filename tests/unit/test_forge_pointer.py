@@ -26,6 +26,7 @@ from manamind.models.forge_pointer import (
     load_pointer_net,
     opp_history_features,
     shaped_returns,
+    ImitateOutput,
 )
 from manamind.training.train_forge import (
     EXPERT_DATA,
@@ -618,3 +619,24 @@ def test_net_size_kwargs_rejects_nonpositive(bad: int) -> None:
         net_size_kwargs(bad, None)
     with pytest.raises(ValueError):
         net_size_kwargs(None, bad)
+
+
+def test_imitation_loss_weights_rescale_policy() -> None:
+    steps = [
+        ImitateOutput(torch.tensor(-0.2), torch.tensor(0.0), True, True, True),
+        ImitateOutput(
+            torch.tensor(-0.8), torch.tensor(0.0), True, True, False
+        ),
+        ImitateOutput(
+            torch.tensor(-0.5), torch.tensor(0.0), False, False, False
+        ),
+    ]
+    returns = [0.0, 0.0, 0.0]
+    _, stats_w = imitation_loss(steps, returns, weights=[1.0, 3.0, 9.0])
+    assert stats_w["bc_nll"] == pytest.approx((1.0 * 0.2 + 3.0 * 0.8) / 4.0)
+    assert stats_w["bc_acc"] == pytest.approx(0.5)
+    assert stats_w["labelled_frac"] == pytest.approx(2.0 / 3.0)
+    _, stats_u = imitation_loss(steps, returns)
+    assert stats_u["bc_nll"] == pytest.approx(0.5)
+    with pytest.raises(ValueError):
+        imitation_loss(steps, returns, weights=[1.0, 3.0])

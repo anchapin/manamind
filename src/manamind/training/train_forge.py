@@ -12,7 +12,15 @@ over every recorded decision before actor-critic training takes over.
 
 ``--deck-pairs`` spreads those imitation games over several deck pairs
 ("deckA,deckB deckC,deckD ..."), one bridge block per pair, so the BC root
-learns from more than one matchup (#96 data axis). Actor-critic games keep
+learns from more than one matchup (#96 data axis).
+
+``--bc-reweight-ref`` adds margin-reweighted BC: a frozen reference
+checkpoint scores every recorded decision once, and each row's policy
+gradient is scaled by ``clip(1 / (p_ref(expert) + eps), 1, cap)``
+(mean-normalized over the train split), so near-tie decisions the
+reference is unsure about train harder and rows it already reproduces
+stay at the base weight. Relative paths resolve against the parent of
+``--out``. Actor-critic games keep
 playing ``--deck-a`` vs ``--deck-b``.
 
 ``--eval-ckpts a.pt,b.pt`` skips training and plays ``--games`` games per
@@ -40,7 +48,7 @@ import resource
 import shutil
 import time
 from pathlib import Path
-from typing import IO, Any, Dict, List, Optional, Sequence
+from typing import IO, Any, Dict, List, Optional, Sequence, Tuple
 
 import torch
 
@@ -185,6 +193,141 @@ class ExpertCorpus(Sequence[Dict[str, Any]]):
         return json.loads(self._fh.readline())
 
 
+def _is_train_game(index: int) -> bool:
+    """``bc_epochs`` holds out every 10th game for validation."""
+    return index % 10 != 9
+
+
+def margin_weights(
+    net: Any,
+    games: Sequence[Any],
+    eps: float = 0.10,
+    cap: float = 4.0,
+    report_every: int = 200_000,
+) -> Tuple[torch.Tensor, List[int], Dict[str, Any]]:
+    """Score every corpus row with a reference policy and weight it (#96).
+
+    The eval misses are near-ties: the expert's action ranks second with
+    17-35 percent of the policy's mass. Rows the reference finds
+    unlikely (``p_ref(expert)`` small) get up to ``cap`` times the
+    gradient of a row it already reproduces,
+    ``w = clip(1 / (p + eps), 1, cap)``, rescaled so the train-split
+    mean is 1.0 and the overall update size matches the unweighted
+    recipe. Rows without a usable expert label weight 1.0 (the policy
+    term skips them anyway); validation games keep their raw weight
+    because the val loss stays unweighted. Callers pass the reference in
+    eval mode (``_load_or_compute_margin_weights`` does).
+
+    Returns the flat per-row weight tensor, per-game offsets into it
+    (``len(games) + 1`` entries), and a summary dict for the log.
+    """
+    total = sum(len(g["decisions"]) for g in games)
+    weights = torch.ones(total, dtype=torch.float32)
+    offsets = [0]
+    n_labelled = 0
+    sum_p = 0.0
+    buckets = [0, 0, 0, 0]  # p < .25, < .5, < .75, >= .75
+    train_sum = 0.0
+    train_rows = 0
+    pos = 0
+    scored = 0
+    next_report = report_every
+    with torch.no_grad():
+        for i, g in enumerate(games):
+            ws: List[float] = []
+            for d in g["decisions"]:
+                out = net.imitate(d)
+                if out.labelled and out.choice:
+                    p = float(torch.exp(out.log_prob))
+                    ws.append(min(max(1.0 / (p + eps), 1.0), cap))
+                    n_labelled += 1
+                    sum_p += p
+                    buckets[
+                        (
+                            0
+                            if p < 0.25
+                            else 1 if p < 0.5 else 2 if p < 0.75 else 3
+                        )
+                    ] += 1
+                else:
+                    ws.append(1.0)
+            if ws:
+                weights[pos : pos + len(ws)] = torch.tensor(ws)
+            offsets.append(pos + len(ws))
+            if _is_train_game(i):
+                train_sum += sum(ws)
+                train_rows += len(ws)
+            pos += len(ws)
+            scored += len(ws)
+            if next_report and scored >= next_report:
+                print(f"BC: weights scored {scored}/{total} rows", flush=True)
+                next_report += report_every
+    mean_w = train_sum / train_rows if train_rows else 1.0
+    if mean_w > 0.0:
+        for i in range(len(games)):
+            if _is_train_game(i):
+                a, b = offsets[i], offsets[i + 1]
+                if b > a:
+                    weights[a:b] /= mean_w
+    summary = {
+        "rows": total,
+        "labelled": n_labelled,
+        "mean_p": round(sum_p / n_labelled, 4) if n_labelled else 0.0,
+        "p_buckets": buckets,
+        "train_mean_w": round(mean_w, 4),
+        "max_w": round(float(weights.max()), 4) if total else 1.0,
+    }
+    return weights, offsets, summary
+
+
+def _load_or_compute_margin_weights(
+    ref_path: Path,
+    games: Sequence[Any],
+    out_dir: Path,
+    eps: float,
+    cap: float,
+) -> Tuple[torch.Tensor, List[int], Dict[str, Any]]:
+    """Compute margin weights once and cache them next to the run (#96).
+
+    A resume re-enters the BC block with the corpus already on disk, so
+    the sidecar (``bc_weights.pt``) keeps a resumed run from paying the
+    scoring pass twice. The cache is reused only while the game count
+    still matches the corpus.
+    """
+    sidecar = out_dir / "bc_weights.pt"
+    if sidecar.exists():
+        try:
+            blob = torch.load(sidecar, map_location="cpu", weights_only=False)
+            if len(blob["offsets"]) == len(games) + 1:
+                print(
+                    "BC: reusing margin weights"
+                    f" rows={blob['summary'].get('rows')}",
+                    flush=True,
+                )
+                blob["summary"]["reused"] = True
+                return blob["weights"], blob["offsets"], blob["summary"]
+        except Exception:
+            pass
+    ckpt = torch.load(ref_path, map_location="cpu", weights_only=False)
+    cfg = ckpt.get("config", {})
+    ref = ForgePointerNet(
+        card_dim=int(cfg.get("card_dim", 64)),
+        state_dim=int(cfg.get("state_dim", 128)),
+    )
+    ref.load_state_dict(ckpt["network"])
+    ref.eval()
+    t0 = time.time()
+    weights, offsets, summary = margin_weights(ref, games, eps=eps, cap=cap)
+    summary["secs"] = round(time.time() - t0, 1)
+    summary["ref"] = str(ref_path)
+    torch.save(
+        {"weights": weights, "offsets": offsets, "summary": summary},
+        sidecar,
+    )
+    print(f"BC: margin weights done {summary}", flush=True)
+    return weights, offsets, summary
+
+
 def bc_epochs(
     net: ForgePointerNet,
     opt: torch.optim.Optimizer,
@@ -195,6 +338,8 @@ def bc_epochs(
     log: Optional[Path] = None,
     val_chunk: int = 4096,
     buffer_rows: int = 1 << 17,
+    weights: Optional[torch.Tensor] = None,
+    weight_offsets: Optional[Sequence[int]] = None,
 ) -> List[Dict[str, Any]]:
     """Extra behaviour-cloning passes; every 10th game is held out.
 
@@ -202,10 +347,15 @@ def bc_epochs(
     one index at a time, so an :class:`ExpertCorpus` never holds the
     corpus as parsed Python objects (the 16k-game corpus killed runs
     44825300109 and 44986357644 as silent exit-1s mid-BC).
+
+    ``weights``/``weight_offsets`` (margin-reweighted BC, #96) scale
+    each row's policy gradient by its weight; the validation loss stays
+    unweighted so ``val_acc`` keeps its historical meaning.
     """
     n = len(games)
-    train_idx = [i for i in range(n) if i % 10 != 9]
-    val_idx = [i for i in range(n) if i % 10 == 9]
+    train_idx = [i for i in range(n) if _is_train_game(i)]
+    val_idx = [i for i in range(n) if not _is_train_game(i)]
+    use_w = weights is not None
     rng = random.Random(seed)
     out: List[Dict[str, Any]] = []
     for ep in range(1, epochs + 1):
@@ -224,10 +374,17 @@ def bc_epochs(
             rng.shuffle(buf)
             for j in range(0, len(buf), batch):
                 rows = buf[j : j + batch]
-                loss, st = imitation_loss(
-                    [net.imitate(d) for d, _ in rows],
-                    [r for _, r in rows],
-                )
+                if not use_w:
+                    loss, st = imitation_loss(
+                        [net.imitate(d) for d, _ in rows],
+                        [r for _, r in rows],
+                    )
+                else:
+                    loss, st = imitation_loss(
+                        [net.imitate(d) for d, _, _ in rows],
+                        [r for _, r, _ in rows],
+                        weights=[w for _, _, w in rows],
+                    )
                 opt.zero_grad()
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_(net.parameters(), 1.0)
@@ -239,7 +396,18 @@ def bc_epochs(
 
         for i in order:
             g = games[i]
-            buf.extend(zip(g["decisions"], g["returns"]))
+            if not use_w:
+                buf.extend(zip(g["decisions"], g["returns"]))
+            else:
+                assert weight_offsets is not None
+                w0 = weight_offsets[i]
+                buf.extend(
+                    zip(
+                        g["decisions"],
+                        g["returns"],
+                        weights[w0 : w0 + len(g["decisions"])].tolist(),
+                    )
+                )
             if len(buf) >= buffer_rows:
                 drain()
         drain()
@@ -330,6 +498,9 @@ def train(
     bc_batch: int = 256,
     card_dim: Optional[int] = None,
     state_dim: Optional[int] = None,
+    bc_reweight_ref: Optional[Path] = None,
+    bc_reweight_eps: float = 0.10,
+    bc_reweight_cap: float = 4.0,
 ) -> Dict[str, Any]:
     """Run ``games`` games, updating every ``update_every`` games.
 
@@ -478,14 +649,30 @@ def train(
         # passes (run 44939730233 skipped them and burned the RL budget).
         if bc_epoch_count > 0:
             _trim_heap("pre-bc")
+            weights = weight_offsets = None
+            corpus = ExpertCorpus(data_path)
+            if bc_reweight_ref is not None:
+                ref = (
+                    bc_reweight_ref
+                    if bc_reweight_ref.is_absolute()
+                    else out_dir.parent / bc_reweight_ref
+                )
+                weights, weight_offsets, wstats = (
+                    _load_or_compute_margin_weights(
+                        ref, corpus, out_dir, bc_reweight_eps, bc_reweight_cap
+                    )
+                )
+                print(f"BC: reweight ref={ref} {wstats}", flush=True)
             bc_epochs(
                 net,
                 opt,
-                ExpertCorpus(data_path),
+                corpus,
                 bc_epoch_count,
                 batch=bc_batch,
                 seed=seed,
                 log=log_path,
+                weights=weights,
+                weight_offsets=weight_offsets,
             )
         state["bc_done"] = True
         _save(
@@ -738,6 +925,24 @@ def main() -> None:
     )
     ap.add_argument("--bc-batch", type=int, default=256)
     ap.add_argument(
+        "--bc-reweight-ref",
+        type=Path,
+        help="reference checkpoint for margin-reweighted BC (#96); "
+        "relative paths resolve against the parent of --out",
+    )
+    ap.add_argument(
+        "--bc-reweight-eps",
+        type=float,
+        default=0.10,
+        help="smoothing added to the reference probability in the weight",
+    )
+    ap.add_argument(
+        "--bc-reweight-cap",
+        type=float,
+        default=4.0,
+        help="ceiling on a single row's margin weight",
+    )
+    ap.add_argument(
         "--card-dim",
         type=int,
         default=None,
@@ -840,6 +1045,9 @@ def main() -> None:
         bc_batch=args.bc_batch,
         card_dim=args.card_dim,
         state_dim=args.state_dim,
+        bc_reweight_ref=args.bc_reweight_ref,
+        bc_reweight_eps=args.bc_reweight_eps,
+        bc_reweight_cap=args.bc_reweight_cap,
     )
     print(json.dumps(meta))
 
