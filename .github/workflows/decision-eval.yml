@@ -25,10 +25,13 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: home-pc-verify-champion
+  cancel-in-progress: false
+
 jobs:
   eval:
-    runs-on:
-      group: home-pc-verify-champion
+    runs-on: [self-hosted, linux, manamind-train]
     timeout-minutes: 30
     env:
       CKPT: ${{ github.event.inputs.ckpt }}
@@ -44,8 +47,6 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-          cache: npm
-          cache-dependency-path: package-lock.json
 
       - name: Validate inputs
         run: |
