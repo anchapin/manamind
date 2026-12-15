@@ -17,6 +17,7 @@ from manamind.models.forge_pointer import (
     NAME_DIM,
     ActOutput,
     ForgePointerNet,
+    ImitateOutput,
     actor_critic_loss,
     card_features,
     deck_bucket,
@@ -26,7 +27,6 @@ from manamind.models.forge_pointer import (
     load_pointer_net,
     opp_history_features,
     shaped_returns,
-    ImitateOutput,
 )
 from manamind.training.train_forge import (
     EXPERT_DATA,
