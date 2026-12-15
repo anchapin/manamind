@@ -229,3 +229,164 @@ def test_bc_epochs_small_buffer_covers_all_rows():
         net, opt, games, epochs=1, batch=8, seed=0, buffer_rows=32
     )
     assert recs[0]["train_rows"] == 135
+
+
+class FakeRefNet:
+    """Reference stand-in for margin_weights: log_prob == d["lp"] verbatim."""
+
+    def train(self, mode: bool = True) -> None:
+        pass
+
+    def imitate(self, d):
+        return ImitateOutput(
+            log_prob=torch.tensor(float(d["lp"])),
+            value=torch.tensor(0.0),
+            labelled=d["labelled"],
+            choice=d["choice"],
+            agree=d["agree"],
+        )
+
+
+def _reweight_games():
+    """10 games: 9 train rows near-ties/confidents, game 9 held out."""
+    games = [
+        {
+            "decisions": [
+                {
+                    "x": -2.2513,
+                    "lp": -2.2513,
+                    "labelled": True,
+                    "choice": True,
+                    "agree": True,
+                },
+                {
+                    "x": 0.4,
+                    "lp": 0.0,
+                    "labelled": False,
+                    "choice": False,
+                    "agree": False,
+                },
+            ],
+            "returns": [0.0, 0.0],
+        },
+    ]
+    for lp in [-0.5] + [-0.5] * 7:
+        games.append(
+            {
+                "decisions": [
+                    {
+                        "x": lp,
+                        "lp": lp,
+                        "labelled": True,
+                        "choice": True,
+                        "agree": True,
+                    },
+                ],
+                "returns": [0.0],
+            }
+        )
+    games.append(
+        {
+            "decisions": [
+                {
+                    "x": -2.2513,
+                    "lp": -2.2513,
+                    "labelled": True,
+                    "choice": True,
+                    "agree": True,
+                },
+            ],
+            "returns": [0.0],
+        }
+    )
+    return games
+
+
+def test_margin_weights_formula_and_normalization():
+    import math
+
+    games = _reweight_games()
+    weights, offsets, summary = tf.margin_weights(FakeRefNet(), games)
+    assert offsets == [0, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+    p_near = math.exp(-2.2513)
+    p_conf = math.exp(-0.5)
+    w_near = min(max(1.0 / (p_near + 0.10), 1.0), 4.0)
+    w_conf = min(max(1.0 / (p_conf + 0.10), 1.0), 4.0)
+    # 10 train rows (9 labelled + 1 unlabelled at 1.0), val game raw
+    mean = (w_near + 1.0 + 8.0 * w_conf) / 10.0
+    assert weights[0].item() == pytest.approx(w_near / mean, rel=1e-6)
+    assert weights[1].item() == pytest.approx(1.0 / mean, rel=1e-6)
+    assert weights[2].item() == pytest.approx(w_conf / mean, rel=1e-6)
+    assert weights[9].item() == pytest.approx(w_conf / mean, rel=1e-6)
+    # validation game (index 9, row 10) keeps its raw weight: the val
+    # loss is unweighted, so it is never normalized
+    assert weights[10].item() == pytest.approx(w_near, rel=1e-6)
+    assert summary["rows"] == 11
+    assert summary["labelled"] == 10
+    assert summary["p_buckets"] == [2, 0, 8, 0]
+    # the summary rounds to 4 decimals for the log line
+    assert summary["train_mean_w"] == pytest.approx(round(mean, 4))
+
+
+def test_bc_epochs_weighted_rows_change_nll():
+    games = _reweight_games()
+    weights, offsets, _ = tf.margin_weights(FakeRefNet(), games)
+    torch.manual_seed(0)
+    net_a = FakeImitateNet()
+    opt_a = torch.optim.Adam(net_a.parameters(), lr=0.01)
+    recs_plain = tf.bc_epochs(
+        net_a, opt_a, games, epochs=1, batch=4, val_chunk=2
+    )
+    torch.manual_seed(0)
+    net_b = FakeImitateNet()
+    opt_b = torch.optim.Adam(net_b.parameters(), lr=0.01)
+    recs_w = tf.bc_epochs(
+        net_b,
+        opt_b,
+        games,
+        epochs=1,
+        batch=4,
+        val_chunk=2,
+        weights=weights,
+        weight_offsets=offsets,
+    )
+    assert recs_plain[0]["train_rows"] == recs_w[0]["train_rows"] == 10
+    assert recs_w[0]["train_nll"] != recs_plain[0]["train_nll"]
+    torch.manual_seed(0)
+    net_c = FakeImitateNet()
+    opt_c = torch.optim.Adam(net_c.parameters(), lr=0.01)
+    recs_one = tf.bc_epochs(
+        net_c,
+        opt_c,
+        games,
+        epochs=1,
+        batch=4,
+        val_chunk=2,
+        weights=torch.ones_like(weights),
+        weight_offsets=offsets,
+    )
+    assert recs_one[0]["train_nll"] == pytest.approx(
+        recs_plain[0]["train_nll"], rel=1e-4
+    )
+
+
+def test_train_applies_margin_reweight(fake_env, tmp_path):
+    """train() scores the corpus with the reference and caches the sidecar."""
+    ckpt = tmp_path / "seed.pt"
+    _write_checkpoint(ckpt, games=2, bc_done=False)
+    out = tmp_path / "run"
+    meta = tf.train(
+        command=["rl"],
+        cwd=None,
+        games=0,
+        out_dir=out,
+        expert_command=["bridgeX"],
+        expert_games=2,
+        bc_epoch_count=1,
+        resume=ckpt,
+        save_every=0,
+        bc_reweight_ref=ckpt,
+    )
+    assert len([r for r in _read_log(out) if "bc_epoch" in r]) == 1
+    assert meta["bc_done"] is True
+    assert (out / "bc_weights.pt").exists()
