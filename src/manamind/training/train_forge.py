@@ -399,7 +399,7 @@ def bc_epochs(
             if not use_w:
                 buf.extend(zip(g["decisions"], g["returns"]))
             else:
-                assert weight_offsets is not None
+                assert weights is not None and weight_offsets is not None
                 w0 = weight_offsets[i]
                 buf.extend(
                     zip(
