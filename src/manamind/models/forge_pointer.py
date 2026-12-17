@@ -17,6 +17,7 @@ Only player-visible information is used (#22).
 from __future__ import annotations
 
 import copy
+import math
 import re
 import zlib
 from dataclasses import dataclass
@@ -302,8 +303,26 @@ class ForgePointerNet(nn.Module):
             nn.Linear(card_dim, card_dim),
             nn.ReLU(),
         )
+        # Opponent-board cross-attention (schema v6, manamind #96): the
+        # own battlefield's pooled summary queries the opponent's per-card
+        # embeddings, so which-card-matters survives instead of blurring
+        # into the mean+max pool. The output projection starts at zero, so
+        # a v6 net computes exactly what a v5 net computes at step 0 and
+        # every older checkpoint loads unchanged.
+        self.opp_attn_heads = 2
+        self.opp_attn_q = nn.Linear(2 * card_dim, card_dim, bias=False)
+        self.opp_attn_k = nn.Linear(card_dim, card_dim, bias=False)
+        self.opp_attn_v = nn.Linear(card_dim, card_dim, bias=False)
+        self.opp_attn_out = nn.Linear(card_dim, card_dim, bias=False)
+        nn.init.zeros_(self.opp_attn_out.weight)
         zones = 3 * 2 * card_dim + 2 * NAME_DIM
-        state_in = zones + GLOBAL_FEATURES + 2 * DECK_DIM + HISTORY_FEATURES
+        state_in = (
+            zones
+            + GLOBAL_FEATURES
+            + 2 * DECK_DIM
+            + HISTORY_FEATURES
+            + card_dim
+        )
         self.state_mlp = nn.Sequential(
             nn.Linear(state_in, state_dim),
             nn.ReLU(),
@@ -393,12 +412,40 @@ class ForgePointerNet(nn.Module):
         assert isinstance(emb, torch.Tensor)
         return emb.reshape(-1)
 
+    def opp_attention(
+        self, own_pool: torch.Tensor, opp_emb: torch.Tensor
+    ) -> torch.Tensor:
+        """Cross-attention of the own-board summary over opponent cards.
+
+        The query is the own battlefield's pooled mean+max, the keys and
+        values are the opponent's per-card embeddings, in
+        ``opp_attn_heads`` heads at ``card_dim // heads`` each. The
+        zero-initialized output projection makes this exactly zero at
+        init, and an empty opponent board returns zero without running.
+        """
+        if opp_emb.shape[0] == 0:
+            return torch.zeros(self.card_dim, device=self._device())
+        heads = self.opp_attn_heads
+        dk = self.card_dim // heads
+        q = self.opp_attn_q(own_pool).view(heads, 1, dk)
+        k = self.opp_attn_k(opp_emb).view(-1, heads, dk).transpose(0, 1)
+        v = self.opp_attn_v(opp_emb).view(-1, heads, dk).transpose(0, 1)
+        # [heads, n, dk] @ [heads, dk, 1] -> scores [heads, n]
+        scores = torch.matmul(k, q.transpose(1, 2)).squeeze(-1)
+        scores = scores / math.sqrt(dk)
+        weights = torch.softmax(scores, dim=-1)
+        # [heads, 1, n] @ [heads, n, dk] -> context [heads, dk]
+        out = torch.matmul(weights.unsqueeze(1), v).squeeze(1)
+        return self.opp_attn_out(out.reshape(self.card_dim))
+
     def encode_state(self, d: Decision) -> torch.Tensor:
         """``[state_dim]`` embedding of the seat's visible view."""
+        own_pool = self._pool(self.encode_cards(d.get("battlefield", [])))
+        opp_cards = self.encode_cards(d.get("opp_battlefield", []))
         parts = [
             self._pool(self.encode_cards(d.get("hand", []))),
-            self._pool(self.encode_cards(d.get("battlefield", []))),
-            self._pool(self.encode_cards(d.get("opp_battlefield", []))),
+            own_pool,
+            self._pool(opp_cards),
             self._names(d.get("graveyard", [])),
             self._names(d.get("opp_graveyard", [])),
             torch.tensor(
@@ -410,6 +457,9 @@ class ForgePointerNet(nn.Module):
                 dtype=torch.float32,
                 device=self._device(),
             ),
+            # Appended LAST: the compat loader zero-pads old checkpoints on
+            # the right, so the column order here is the load contract.
+            self.opp_attention(own_pool, opp_cards),
         ]
         state: torch.Tensor = self.state_mlp(torch.cat(parts))
         return state
@@ -908,14 +958,19 @@ def load_pointer_net(
     proj = net.state_mlp[0]
     assert isinstance(proj, nn.Linear)
     if w is not None and w.shape[1] != proj.in_features:
-        v2_width = proj.in_features - HISTORY_FEATURES
+        # Widths by schema: v6 appends the opponent-attention output
+        # (``card_dim`` wide) after the history inputs; v5/v2/v1 are
+        # narrower still. The attention output is the LAST input column,
+        # so every older checkpoint zero-pads on the right.
+        v5_width = proj.in_features - net.card_dim
+        v2_width = v5_width - HISTORY_FEATURES
         v1_width = v2_width - 2 * DECK_DIM
-        if w.shape[1] not in (v2_width, v1_width):
+        if w.shape[1] not in (v5_width, v2_width, v1_width):
             raise ValueError(
                 "state_mlp.0.weight has width "
                 f"{w.shape[1]}; expected {proj.in_features} "
-                f"(schema v3), {v2_width} (schema v2) or "
-                f"{v1_width} (schema v1)"
+                f"(schema v6), {v5_width} (schema v5), {v2_width} "
+                f"(schema v2) or {v1_width} (schema v1)"
             )
         pad = torch.zeros(w.shape[0], proj.in_features - w.shape[1])
         state["state_mlp.0.weight"] = torch.cat([w, pad], dim=1)
@@ -924,7 +979,12 @@ def load_pointer_net(
         k.startswith("matchup_value_heads.") for k in state
     ):
         net.refresh_matchup_heads()
-    allowed = ("deck_emb.", "matchup_value_heads.", "value_route")
+    allowed = (
+        "deck_emb.",
+        "matchup_value_heads.",
+        "value_route",
+        "opp_attn",
+    )
     bad_missing = [k for k in loaded.missing_keys if not k.startswith(allowed)]
     if bad_missing or loaded.unexpected_keys:
         # Surface the real mismatch instead of a silently partial load.
