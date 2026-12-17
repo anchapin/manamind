@@ -501,11 +501,13 @@ class MCTSAgent(Agent):
             else:
                 mixed = root_value
             completed = np.where(visited, q, mixed)
-            return np.clip((completed + 1.0) / 2.0, 0.0, 1.0)
+            clipped: np.ndarray = np.clip((completed + 1.0) / 2.0, 0.0, 1.0)
+            return clipped
 
         def sigma(q: np.ndarray) -> np.ndarray:
             max_visits = max((c.visits for c in children), default=0)
-            return (self.c_visit + max_visits) * self.c_scale * q
+            scaled: np.ndarray = (self.c_visit + max_visits) * self.c_scale * q
+            return scaled
 
         considered = min(max(self.gumbel_k, 1), count)
         remaining = list(np.argsort(-(gumbel + logits))[:considered])

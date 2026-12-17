@@ -75,7 +75,8 @@ class ResidualBlock(nn.Module):
         x = self.dropout2(x)
 
         # Residual connection
-        return x + residual
+        out: torch.Tensor = x + residual
+        return out
 
 
 class AttentionLayer(nn.Module):

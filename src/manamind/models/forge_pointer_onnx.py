@@ -33,6 +33,7 @@ refuse a schema version they don't know.
 
 import argparse
 import json
+import math
 from pathlib import Path
 from typing import Any, Dict, List, Sequence, Tuple, cast
 
@@ -143,6 +144,42 @@ class PointerExport(nn.Module):
         mean: torch.Tensor = emb.sum(0) / torch.clamp(m.sum(), min=1.0)
         return mean
 
+    def _opp_attn(
+        self,
+        bf_pool: torch.Tensor,
+        obf_x: torch.Tensor,
+        obf_id: torch.Tensor,
+        obf_m: torch.Tensor,
+    ) -> torch.Tensor:
+        """Cross-attention of the own-board pool over opponent cards.
+
+        Mirrors ``ForgePointerNet.opp_attention`` on the padded export
+        inputs: masked rows carry -inf scores and zero values, so padding
+        contributes nothing, and an empty opponent board still lands on
+        exactly zero (its keys and values are all zero).
+        """
+        net = self.net
+        m = obf_m.unsqueeze(-1)
+        emb = self._cards(obf_x, obf_id) * m
+        heads = net.opp_attn_heads
+        dk = net.card_dim // heads
+        q = net.opp_attn_q(bf_pool).view(heads, 1, dk)
+        n = emb.shape[0]
+        k = net.opp_attn_k(emb).view(n, heads, dk).transpose(0, 1)
+        v = net.opp_attn_v(emb).view(n, heads, dk).transpose(0, 1)
+        # [heads, n, dk] @ [heads, dk, 1] -> scores [heads, n]
+        scores = torch.matmul(k, q.transpose(1, 2)).squeeze(-1)
+        scores = scores / math.sqrt(dk)
+        # Masked rows sink to -1e9, which underflows to weight 0 in
+        # float32 softmax, matching the torch path's exact softmax over
+        # real cards only.
+        scores = scores + (1.0 - obf_m).unsqueeze(0) * (-1e9)
+        weights = torch.softmax(scores, dim=-1)
+        # [heads, 1, n] @ [heads, n, dk] -> context [heads, dk]
+        out = torch.matmul(weights.unsqueeze(1), v).squeeze(1)
+        ctx: torch.Tensor = net.opp_attn_out(out.reshape(net.card_dim))
+        return ctx
+
     def forward(self, *args: torch.Tensor) -> Tuple[torch.Tensor, ...]:
         a = dict(zip(INPUT_NAMES, args))
         net = self.net
@@ -158,6 +195,12 @@ class PointerExport(nn.Module):
                     net.deck_emb(a["own_deck"].long()).reshape(-1),
                     net.deck_emb(a["opp_deck"].long()).reshape(-1),
                     a["hist"],
+                    self._opp_attn(
+                        self._pool(a["bf_x"], a["bf_id"], a["bf_m"]),
+                        a["obf_x"],
+                        a["obf_id"],
+                        a["obf_m"],
+                    ),
                 ]
             )
         )

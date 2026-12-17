@@ -533,11 +533,18 @@ def test_load_pointer_net_pads_a_v1_checkpoint(tmp_path: Path) -> None:
 
 
 def test_deck_dim_is_the_warm_start_pad() -> None:
+    # Widths stack by schema: v6 adds the opponent-attention output
+    # (card_dim wide) after the history inputs; deck identity and history
+    # pad older checkpoints on the right the same way.
     zones = 3 * 2 * ForgePointerNet().card_dim + 2 * NAME_DIM
     net = ForgePointerNet()
     assert (
         net.state_mlp[0].in_features
-        == zones + GLOBAL_FEATURES + 2 * DECK_DIM + HISTORY_FEATURES
+        == zones
+        + GLOBAL_FEATURES
+        + 2 * DECK_DIM
+        + HISTORY_FEATURES
+        + net.card_dim
     )
 
 
