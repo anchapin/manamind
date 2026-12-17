@@ -436,7 +436,8 @@ class ForgePointerNet(nn.Module):
         weights = torch.softmax(scores, dim=-1)
         # [heads, 1, n] @ [heads, n, dk] -> context [heads, dk]
         out = torch.matmul(weights.unsqueeze(1), v).squeeze(1)
-        return self.opp_attn_out(out.reshape(self.card_dim))
+        ctx: torch.Tensor = self.opp_attn_out(out.reshape(self.card_dim))
+        return ctx
 
     def encode_state(self, d: Decision) -> torch.Tensor:
         """``[state_dim]`` embedding of the seat's visible view."""

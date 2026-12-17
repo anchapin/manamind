@@ -177,7 +177,8 @@ class PointerExport(nn.Module):
         weights = torch.softmax(scores, dim=-1)
         # [heads, 1, n] @ [heads, n, dk] -> context [heads, dk]
         out = torch.matmul(weights.unsqueeze(1), v).squeeze(1)
-        return net.opp_attn_out(out.reshape(net.card_dim))
+        ctx: torch.Tensor = net.opp_attn_out(out.reshape(net.card_dim))
+        return ctx
 
     def forward(self, *args: torch.Tensor) -> Tuple[torch.Tensor, ...]:
         a = dict(zip(INPUT_NAMES, args))
