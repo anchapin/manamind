@@ -113,7 +113,9 @@ class ForgeEnv:
             cwd=self._cwd,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
+            # Inherit stderr so bridge crash output lands in the
+            # workflow's stderr log instead of being discarded.
+            stderr=None,
             text=True,
             bufsize=1,
         )
