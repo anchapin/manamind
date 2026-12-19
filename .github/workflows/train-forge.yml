@@ -30,7 +30,7 @@ concurrency:
 jobs:
   train:
     runs-on: [self-hosted, linux, manamind-train]
-    timeout-minutes: 1440
+    timeout-minutes: 2880
     env:
       RUN_NAME: ${{ github.event.inputs.run_name }}
       TRAIN_ARGS: ${{ github.event.inputs.args }}
