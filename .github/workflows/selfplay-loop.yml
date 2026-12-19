@@ -54,7 +54,7 @@ concurrency:
 jobs:
   loop:
     runs-on: [self-hosted, linux, manamind-train]
-    timeout-minutes: 1440
+    timeout-minutes: 2880
     env:
       RUN_NAME: ${{ github.event.inputs.run_name }}
       INIT: ${{ github.event.inputs.init }}
