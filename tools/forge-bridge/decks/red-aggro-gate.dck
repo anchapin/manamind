@@ -1,0 +1,23 @@
+[shop]
+WinsToUnlock=0
+Credits=999
+MinDifficulty=0
+MaxDifficulty=5
+[metadata]
+Name=red-aggro-gate
+Description=Gate-balance pair (pn scripts/data/decks/gate-balance-decks.json v6)
+Deck Type=constructed
+[Main]
+4 Burst Lightning
+4 Fanatical Firebrand
+4 Hired Claw
+3 Lightning Strike
+2 Magda, the Hoardmaster
+2 Magmatic Hellkite
+23 Mountain
+4 Nova Hellkite
+3 Samut, Hazoret's Champion
+2 Sarkhan, Dragon Ascendant
+2 Shock
+4 Smaug the Magnificent
+3 Sunspine Lynx
