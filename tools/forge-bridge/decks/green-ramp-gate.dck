@@ -1,0 +1,23 @@
+[shop]
+WinsToUnlock=0
+Credits=999
+MinDifficulty=0
+MaxDifficulty=5
+[metadata]
+Name=green-ramp-gate
+Description=Gate-balance pair (pn scripts/data/decks/gate-balance-decks.json v6)
+Deck Type=constructed
+[Main]
+2 Apothecary Stomper
+2 Coliseum Behemoth
+4 Druid of the Cowl
+3 Elfsworn Giant
+1 Eumidian Terrabotanist
+26 Forest
+4 Llanowar Elves
+2 Pelakka Wurm
+2 Primordial Pachyderm
+4 Rampaging Baloths
+4 Regal Imperiosaur
+2 Sazh's Chocobo
+4 Thrashing Brontodon
