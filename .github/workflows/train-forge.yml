@@ -115,6 +115,21 @@ jobs:
             | grep -v '^\(DEBUG\|INFO\)' | tail -n 2000 > "results/forge_${RUN_NAME}_run.log"
           tail -5 "results/forge_${RUN_NAME}_run.log"
 
+      - name: Capture crash evidence
+        if: failure()
+        run: |
+          mkdir -p results
+          {
+            echo "=== coredumpctl list ==="
+            coredumpctl list --no-pager 2>&1 | tail -30
+            echo
+            echo "=== coredumpctl info ==="
+            coredumpctl info 2>&1 | tail -150
+            echo
+            echo "=== journalctl kernel ==="
+            journalctl -k -n 150 --no-pager 2>&1 | tail -150
+          } > "results/forge_${RUN_NAME}_crash_evidence.txt" 2>&1 || true
+
       - name: Collect log
         if: always()
         run: cp "$HOME/manamind-runs/$RUN_NAME/log.jsonl" "results/forge_${RUN_NAME}_log.jsonl" || true
