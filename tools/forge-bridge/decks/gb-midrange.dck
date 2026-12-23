@@ -1,0 +1,26 @@
+[shop]
+WinsToUnlock=0
+Credits=999
+MinDifficulty=0
+MaxDifficulty=5
+[metadata]
+Name=gb-midrange
+Description=Wide3 corpus: green-black midrange (accelerants, removal, value bodies)
+Deck Type=constructed
+[Main]
+4 Elvish Mystic
+2 Llanowar Elves
+4 Sakura-Tribe Elder
+4 Fatal Push
+3 Grasp of Darkness
+2 Murder
+3 Kitchen Finks
+2 Scavenging Ooze
+2 Nantuko Husk
+3 Colossal Dreadmaw
+3 Thragtusk
+2 Wurmcoil Engine
+2 Dead Weight
+10 Forest
+10 Swamp
+4 Evolving Wilds

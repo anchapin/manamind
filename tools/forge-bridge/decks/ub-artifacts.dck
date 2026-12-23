@@ -1,0 +1,23 @@
+[shop]
+WinsToUnlock=0
+Credits=999
+MinDifficulty=0
+MaxDifficulty=5
+[metadata]
+Name=ub-artifacts
+Description=Wide3 corpus: blue-black artifacts (ramp rocks, removal, late artifact beats)
+Deck Type=constructed
+[Main]
+4 Solemn Simulacrum
+4 Mind Stone
+4 Everflowing Chalice
+3 Hedron Archive
+3 Phyrexian Arena
+2 Wurmcoil Engine
+2 Inkwell Leviathan
+2 Sundering Titan
+4 Doom Blade
+4 Go for the Throat
+4 Mana Leak
+12 Island
+12 Swamp

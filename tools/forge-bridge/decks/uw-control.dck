@@ -1,0 +1,23 @@
+[shop]
+WinsToUnlock=0
+Credits=999
+MinDifficulty=0
+MaxDifficulty=5
+[metadata]
+Name=uw-control
+Description=Wide3 corpus: blue-white control (countermagic, removal, late fliers)
+Deck Type=constructed
+[Main]
+4 Mana Leak
+4 Cancel
+2 Negate
+3 Swords to Plowshares
+3 Condemn
+4 Divination
+2 Sleep
+4 Wall of Frost
+3 Kor Skyfisher
+3 Serra Angel
+2 Baneslayer Angel
+13 Island
+13 Plains
