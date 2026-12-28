@@ -2,6 +2,7 @@
 
 import json
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -14,6 +15,7 @@ from manamind.training.selfplay_loop import (
     run,
     seat_weight_flags,
     table,
+    train_subprocess,
 )
 
 
@@ -1228,3 +1230,54 @@ def test_default_gate_without_pairs_is_unchanged(tmp_path: Path) -> None:
     assert "--gate-pairs" not in gate_cmds[0]
     gate = json.loads((tmp_path / "run/rounds/0001/gate.json").read_text())
     assert "pairs" not in gate
+
+
+def test_train_subprocess_parses_the_final_stdout_line(capsys) -> None:
+    cmd = [
+        sys.executable,
+        "-c",
+        "import json\nprint('epoch noise')\n" "print(json.dumps({'ok': 1}))\n",
+    ]
+    assert train_subprocess(cmd) == {"ok": 1}
+    assert "epoch noise" in capsys.readouterr().out
+
+
+def test_train_subprocess_retries_a_signal_kill(tmp_path: Path) -> None:
+    marker = tmp_path / "crashed"
+    cmd = [
+        sys.executable,
+        "-c",
+        "import json, os, pathlib, sys\n"
+        "marker = pathlib.Path(sys.argv[1])\n"
+        "if marker.exists():\n"
+        "    print(json.dumps({'ok': 2}))\n"
+        "else:\n"
+        "    marker.write_text('crashed')\n"
+        "    os.kill(os.getpid(), 11)\n",
+        str(marker),
+    ]
+    assert train_subprocess(cmd) == {"ok": 2}
+    assert marker.exists()
+
+
+def test_train_subprocess_does_not_retry_a_clean_exit(tmp_path: Path) -> None:
+    marker = tmp_path / "runs"
+    cmd = [
+        sys.executable,
+        "-c",
+        "import pathlib, sys\n"
+        "pathlib.Path(sys.argv[1]).open('a').write('x')\n"
+        "raise SystemExit(3)\n",
+        str(marker),
+    ]
+    with pytest.raises(subprocess.CalledProcessError) as exc:
+        train_subprocess(cmd)
+    assert exc.value.returncode == 3
+    assert marker.read_text() == "x"
+
+
+def test_train_subprocess_raises_after_two_signal_kills() -> None:
+    cmd = [sys.executable, "-c", "import os\nos.kill(os.getpid(), 11)\n"]
+    with pytest.raises(subprocess.CalledProcessError) as exc:
+        train_subprocess(cmd)
+    assert exc.value.returncode == -11
