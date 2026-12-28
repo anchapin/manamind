@@ -84,9 +84,11 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import re
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 from typing import (
     Any,
@@ -101,10 +103,11 @@ from typing import (
 import torch
 
 from manamind.models.forge_pointer import ForgePointerNet, load_pointer_net
-from manamind.training.train_selfplay import BUFFER_GAMES
-from manamind.training.train_selfplay import build_parser as train_parser
-from manamind.training.train_selfplay import run as train_run
-from manamind.training.train_selfplay import save_checkpoint
+from manamind.training.train_selfplay import (
+    BUFFER_GAMES,
+    enable_faulthandler,
+    save_checkpoint,
+)
 
 Runner = Callable[[List[str], Path], None]
 Trainer = Callable[[List[str]], Dict[str, Any]]
@@ -128,9 +131,63 @@ def run_cmd(cmd: List[str], cwd: Path) -> None:
     subprocess.run(cmd, cwd=cwd, check=True)
 
 
+def _stream_train(cmd: Sequence[str]) -> Tuple[Dict[str, Any], int]:
+    """Run one training attempt, echoing its stdout; return (result, code).
+
+    ``main`` of the child prints its result dict as the final stdout
+    line, after any progress lines.
+    """
+    # Cap glibc's per-thread arenas (read at child start): the train is
+    # the run's largest allocator event and the host is memory-pressured.
+    env = dict(os.environ, MALLOC_ARENA_MAX="2")
+    proc = subprocess.Popen(
+        list(cmd), stdout=subprocess.PIPE, text=True, env=env
+    )
+    assert proc.stdout is not None
+    last = ""
+    for line in proc.stdout:
+        last = line
+        print(line, end="", flush=True)
+    proc.wait()
+    code = proc.returncode if proc.returncode is not None else 1
+    if code != 0:
+        return {}, code
+    try:
+        return json.loads(last), 0
+    except ValueError:
+        return {}, 0
+
+
+def train_subprocess(cmd: Sequence[str], retries: int = 1) -> Dict[str, Any]:
+    """Run one training command in a fresh interpreter; retry signal kills.
+
+    Three wide2 ladder runs died inside the train step (#96): SIGSEGV in
+    rounds 7-8, no OOM, no traceback, while the identical buffer trained
+    cleanly on a later attempt. The train ran in-process inside the loop
+    interpreter, which by round 7 carries a day of torch and buffer
+    state, so every round now trains in a fresh interpreter; one retry
+    absorbs a single corrupting event, since the buffer is on disk and
+    retraining it is idempotent. A clean nonzero exit is a code bug and
+    is not retried.
+    """
+    for attempt in range(1 + retries):
+        result, code = _stream_train(cmd)
+        if code == 0:
+            return result
+        if code > 0 or attempt >= retries:
+            raise subprocess.CalledProcessError(code, list(cmd))
+        print(
+            f"train_subprocess: killed by signal {-code}; retrying once",
+            flush=True,
+        )
+    raise AssertionError("unreachable")  # every pass returns or raises
+
+
 def train_cmd(argv: List[str]) -> Dict[str, Any]:
-    """Train one candidate in-process with ``train_selfplay``."""
-    return train_run(train_parser().parse_args(argv))
+    """Train one candidate in a fresh ``train_selfplay`` interpreter."""
+    return train_subprocess(
+        [sys.executable, "-m", "manamind.training.train_selfplay", *argv]
+    )
 
 
 def elo_diff(score: float, games: int) -> float:
@@ -1344,6 +1401,7 @@ def strip_opp_history(path: Path) -> None:
 
 
 def main(argv: Optional[Sequence[str]] = None) -> None:
+    enable_faulthandler()
     args = build_parser().parse_args(argv)
     if args.anchor_games < 0 or args.anchor_games % 2:
         raise SystemExit("--anchor-games must be 0 or a positive even number")

@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import faulthandler
 import gzip
 import json
 import random
@@ -1191,7 +1192,20 @@ def build_parser() -> argparse.ArgumentParser:
     return ap
 
 
+def enable_faulthandler() -> None:
+    """Dump the Python stack to stderr on a fatal signal (SIGSEGV, etc.).
+
+    Under pytest's captured stdio ``fileno`` fails, so anything that is
+    not a real console keeps the process quiet instead.
+    """
+    try:
+        faulthandler.enable()
+    except (AttributeError, OSError, ValueError):
+        pass
+
+
 def main(argv: Optional[Sequence[str]] = None) -> None:
+    enable_faulthandler()
     meta = run(build_parser().parse_args(argv))
     print(json.dumps({k: v for k, v in meta.items() if k != "history"}))
 
