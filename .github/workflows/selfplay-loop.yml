@@ -140,8 +140,24 @@ jobs:
             echo "=== coredumpctl info ==="
             coredumpctl info 2>&1 | tail -150
             echo
-            echo "=== journalctl kernel ==="
-            journalctl -k -n 150 --no-pager 2>&1 | tail -150
+            echo "=== journalctl kernel, oom/segfault filtered (last 4000 lines) ==="
+            journalctl -k --no-pager -n 4000 2>&1 | grep -iE "oom|out of memory|killed process|segfault|general protection" | tail -80
+            echo
+            echo "=== journalctl kernel raw tail ==="
+            journalctl -k --no-pager -n 80 2>&1 | tail -80
+            echo
+            echo "=== earlyoom unit (last 60 lines) ==="
+            journalctl -u earlyoom --no-pager -n 60 2>&1 || true
+            echo
+            echo "=== systemd-oomd unit (last 60 lines) ==="
+            journalctl -u systemd-oomd --no-pager -n 60 2>&1 || true
+            echo
+            echo "=== userspace journal, oom filter (last 20000 lines) ==="
+            journalctl --no-pager -n 20000 2>/dev/null | grep -iE "oom|out of memory|badness|SIGTERM|SIGKILL" | tail -80 || true
+            echo
+            echo "=== memory snapshot at capture ==="
+            free -h 2>&1
+            ps aux --sort=-rss 2>/dev/null | head -16 || true
           } > "results/selfplay_${RUN_NAME}_crash_evidence.txt" 2>&1 || true
 
       - name: Collect results
@@ -169,11 +185,11 @@ jobs:
           MD="results/selfplay_${RUN_NAME}_loop.md"
           [ -f "$MD" ] || exit 0
           {
-            echo "**Self-play loop \`${RUN_NAME}\`**"
+            echo "**Self-play loop `${RUN_NAME}`**"
             echo
             cat "$MD"
             echo
-            echo "_[Run](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}), manamind \`${REF}\`, planar-nexus \`${PN_REF}\`._"
+            echo "_[Run](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}), manamind `${REF}`, planar-nexus `${PN_REF}`._"
           } > results/comment.md
           cat results/comment.md >> "$GITHUB_STEP_SUMMARY"
           if [ -n "$ISSUE" ]; then
