@@ -13,20 +13,34 @@ Example::
     PYTHONPATH=src python -m manamind.training.train_selfplay \\
         --data runs/selfplay/round1 --init runs/selfplay/round0/last.pt \\
         --epochs 2 --out runs/selfplay/round1 --onnx
+
+Streaming (#96): the default path never holds every buffered decision
+in RAM. The buffer loads as a byte-offset corpus (the earlyoom kills of
+Dec 29-30 fired while the materialized load sat at ~26 GB RSS), epochs
+draw exactly as before and train one block of ``--stream-block``
+decisions at a time. ``--value-target-nstep`` / ``--value-td-lambda``
+keep the materialized path (they need every buffered state addressable
+at once).
 """
 
 from __future__ import annotations
 
 import argparse
+import array
+import bisect
 import copy
 import faulthandler
 import gzip
 import json
 import random
+import resource
+import shutil
 import time
+from itertools import islice
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
+import numpy as np
 import torch
 import torch.nn as nn
 
@@ -42,6 +56,23 @@ from manamind.training.audit_labels import audit_decision
 
 BUFFER_GAMES = 20_000
 """Replay buffer cap from #87: the newest this many games."""
+
+STREAM_BLOCK = 262_144
+"""Streaming mode: decisions held parsed per training block (#96).
+
+The earlyoom kills that ended the Dec 29-30 wide2 attempts all fired
+while ``load_selfplay`` held every buffered game parsed in RAM (~26 GB
+on the 31 GB box). Streaming mode trains the same slots with only one
+block's games parsed at a time; this bounds the block's RSS.
+"""
+
+
+def _maxrss_mb() -> int:
+    """Peak RSS so far, in MiB, for the streaming log lines (#96)."""
+    try:
+        return int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024)
+    except (AttributeError, OSError, ValueError):
+        return -1
 
 
 def matchup_decks_arg(args: argparse.Namespace) -> Optional[Tuple[str, ...]]:
@@ -83,7 +114,12 @@ def _open(path: Path) -> Iterable[str]:
 
 
 def selfplay_files(paths: Sequence[Path]) -> List[Path]:
-    """``*.jsonl`` / ``*.jsonl.gz`` files under ``paths``, oldest first."""
+    """``*.jsonl`` / ``*.jsonl.gz`` files under ``paths``, oldest first.
+
+    A ``.gz`` whose plain ``.jsonl`` sibling exists is skipped: the
+    sibling is those same games decompressed (the streaming corpus's
+    one-time copy, #96), so counting both would double the buffer.
+    """
     found: List[Path] = []
     for p in paths:
         if p.is_dir():
@@ -96,7 +132,342 @@ def selfplay_files(paths: Sequence[Path]) -> List[Path]:
             found.append(p)
         else:
             raise FileNotFoundError(p)
-    return sorted(set(found), key=lambda f: (f.stat().st_mtime, str(f)))
+    unique = sorted(set(found), key=lambda f: (f.stat().st_mtime, str(f)))
+    plains = {
+        f.with_suffix("")
+        for f in unique
+        if f.suffix == ".gz" and f.with_suffix("").exists()
+    }
+    return [
+        f
+        for f in unique
+        if f.suffix != ".gz" or f.with_suffix("") not in plains
+    ]
+
+
+def _maxrss_mb() -> int:
+    """Peak RSS so far, in MiB, for the streaming log lines (#96)."""
+    try:
+        return int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024)
+    except (AttributeError, OSError, ValueError):
+        return -1
+
+
+class SelfplayCorpus:
+    """Lazy, re-iterable view of the self-play replay buffer (#96).
+
+    The earlyoom SIGTERMs that ended three wide2 attempts all fired while
+    ``load_selfplay`` held every buffered game parsed in RAM (~26 GB on
+    the 31 GB box as the train step ramped). This mirrors ExpertCorpus
+    (train_forge #152/#154): ``.gz`` buffers are decompressed once into
+    plain jsonl siblings (atomic replace, stale tmp cleaned, later runs
+    reuse the plain file), one parse pass records each game's byte
+    offset, decision count and expert flag with only one game in RAM at
+    a time, and the newest ``buffer_games`` games are kept the way
+    ``load_selfplay`` keeps them (newest across all files). A decision
+    is parsed from disk only when something reads it.
+    """
+
+    def __init__(
+        self, paths: Sequence[Path], buffer_games: int = BUFFER_GAMES
+    ) -> None:
+        self.buffer_games = buffer_games
+        files = selfplay_files(paths)
+        # Phase 1: validate and count every game the materialized path
+        # would have loaded (same ValueError), streaming one line at a
+        # time. Nothing is decompressed or retained yet.
+        per_file: List[Tuple[Path, int]] = []
+        total_games = 0
+        for path in files:
+            n_games = 0
+            opener = gzip.open if path.suffix == ".gz" else open
+            with opener(path, "rb") as fh:
+                for line in fh:
+                    if not line.strip():
+                        continue
+                    rec = json.loads(line)
+                    if len(rec.get("decisions", [])) != len(
+                        rec.get("returns", [])
+                    ):
+                        raise ValueError(
+                            f"{path}: decisions and returns differ"
+                        )
+                    n_games += 1
+            per_file.append((path, n_games))
+            total_games += n_games
+        # Phase 2: decompress only the files that hold kept games, and
+        # carry the source's timestamps over so the plain sibling sorts
+        # exactly where its .gz did.
+        cutoff = (
+            total_games - buffer_games
+            if 0 < buffer_games < total_games
+            else 0
+        )
+        self._plain: List[Optional[Path]] = []
+        before = 0
+        for path, n_games in per_file:
+            plain: Optional[Path] = path
+            if path.suffix == ".gz":
+                plain = path.with_suffix("")
+                if before + n_games <= cutoff:
+                    plain = None
+                elif (
+                    not plain.exists()
+                    or plain.stat().st_mtime < path.stat().st_mtime
+                ):
+                    tmp = plain.parent / (plain.name + ".tmp")
+                    if tmp.exists():
+                        tmp.unlink()
+                    with gzip.open(path, "rb") as src, tmp.open("wb") as dst:
+                        shutil.copyfileobj(src, dst)
+                    tmp.replace(plain)
+                    shutil.copystat(path, plain)
+            self._plain.append(plain)
+            before += n_games
+        # Phase 3: index the kept games off the plain files. Games the
+        # buffer cap drops are never decompressed or parsed twice.
+        offsets = array.array("q")
+        counts = array.array("i")
+        expert = array.array("b")
+        file_of = array.array("i")
+        skipped = cutoff
+        for file_index, (plain, (_, n_games)) in enumerate(
+            zip(self._plain, per_file)
+        ):
+            if skipped >= n_games:
+                skipped -= n_games
+                continue
+            if plain is None:
+                raise RuntimeError("plain file missing for kept games")
+            with plain.open("rb") as fh:
+                skip = skipped
+                skipped = 0
+                while True:
+                    offset = fh.tell()
+                    line = fh.readline()
+                    if not line:
+                        break
+                    if not line.strip():
+                        continue
+                    if skip:
+                        skip -= 1
+                        continue
+                    rec = json.loads(line)
+                    decisions = rec.get("decisions", [])
+                    if len(decisions) != len(rec.get("returns", [])):
+                        raise ValueError(
+                            f"{plain}: decisions and returns differ"
+                        )
+                    offsets.append(offset)
+                    counts.append(len(decisions))
+                    file_of.append(file_index)
+                    expert.extend(
+                        1 if str(d.get("source", "net")) == "expert" else 0
+                        for d in decisions
+                    )
+        self._offsets = offsets
+        self._counts = counts
+        self._expert = expert
+        self._file_of = file_of
+        starts = array.array("q")
+        running = 0
+        for count in counts:
+            starts.append(running)
+            running += count
+        self._starts = starts
+        self._decisions = running
+        self._fhs: List[Any] = [None] * len(self._plain)
+        self._cached_game = -1
+        self._game_cache: Optional[Dict[str, Any]] = None
+
+    @property
+    def games(self) -> int:
+        """Games kept: the newest ``buffer_games`` across all files."""
+        return len(self._offsets)
+
+    def __len__(self) -> int:
+        return self._decisions
+
+    def game_id(self, index: int) -> int:
+        """Which game holds decision ``index`` (decisions run per game)."""
+        return bisect.bisect_right(self._starts, index) - 1
+
+    def game_of(self, index: int) -> Tuple[int, int]:
+        """``(game, position)`` for decision ``index``."""
+        game = self.game_id(index)
+        return game, index - self._starts[game]
+
+    def _handle(self, file_index: int) -> Any:
+        fh = self._fhs[file_index]
+        if fh is None:
+            fh = self._fhs[file_index] = self._plain[file_index].open("rb")
+        return fh
+
+    def game(self, index: int) -> Dict[str, Any]:
+        """Parse game ``index`` (one line), caching the last parse."""
+        if self._cached_game == index and self._game_cache is not None:
+            return self._game_cache
+        fh = self._handle(self._file_of[index])
+        fh.seek(self._offsets[index])
+        rec = json.loads(fh.readline())
+        self._cached_game = index
+        self._game_cache = rec
+        return rec
+
+    def sample(self, index: int) -> Tuple[Dict[str, Any], float]:
+        """``(decision, return)`` for decision ``index``, parsed on demand."""
+        game, position = self.game_of(index)
+        rec = self.game(game)
+        return rec["decisions"][position], rec["returns"][position]
+
+    def __getitem__(self, index: int) -> Tuple[Dict[str, Any], float]:
+        return self.sample(index)
+
+    def __iter__(self) -> Iterable[Tuple[Dict[str, Any], float]]:
+        for g in range(self.games):
+            rec = self.game(g)
+            for d, r in zip(rec["decisions"], rec["returns"]):
+                yield d, r
+
+    def iter_games(self) -> Iterable[Dict[str, Any]]:
+        """Parsed games in buffer order, one in RAM at a time."""
+        for g in range(self.games):
+            yield self.game(g)
+
+    def expert_flags(self) -> array.array:
+        """Per-decision ``source == 'expert'`` flags, corpus-ordered."""
+        return self._expert
+
+    def close(self) -> None:
+        for fh in self._fhs:
+            if fh is not None:
+                fh.close()
+        self._fhs = [None] * len(self._plain)
+
+
+class SelfplaySamples(Sequence[Tuple[Dict[str, Any], float]]):
+    """Lazy ``(decision, return)`` view over a :class:`SelfplayCorpus`.
+
+    Stands in for the ``load_selfplay`` + ``flatten`` lists: same length,
+    same order, same pairs, but a decision is parsed only when something
+    reads it. ``indices`` maps slot -> corpus decision (``None`` keeps
+    identity, so carving, expert filtering and mixing stay pure index
+    math); ``values`` carries per-slot value-target overrides (``None``
+    keeps the recorded outcomes).
+    """
+
+    def __init__(
+        self,
+        corpus: SelfplayCorpus,
+        indices: Optional[array.array] = None,
+        values: Optional[array.array] = None,
+    ) -> None:
+        self.corpus = corpus
+        self.indices_ = indices
+        self._values = values
+        if (
+            indices is not None
+            and values is not None
+            and len(indices) != len(values)
+        ):
+            raise ValueError("indices and values lengths differ")
+
+    def __len__(self) -> int:
+        if self.indices_ is None:
+            return len(self.corpus)
+        return len(self.indices_)
+
+    def corpus_index(self, slot: int) -> int:
+        if self.indices_ is None:
+            return slot
+        return self.indices_[slot]
+
+    def slot_value(self, slot: int, recorded: float) -> float:
+        if self._values is None:
+            return recorded
+        return self._values[slot]
+
+    def __getitem__(self, item: Any) -> Any:
+        if isinstance(item, slice):
+            return [self[i] for i in range(*item.indices(len(self)))]
+        decision, recorded = self.corpus.sample(self.corpus_index(item))
+        return decision, self.slot_value(item, recorded)
+
+    def __iter__(self) -> Iterable[Tuple[Dict[str, Any], float]]:
+        current = -1
+        rec: Optional[Dict[str, Any]] = None
+        for slot in range(len(self)):
+            game, position = self.corpus.game_of(self.corpus_index(slot))
+            if game != current:
+                rec = self.corpus.game(game)
+                current = game
+            yield (
+                rec["decisions"][position],
+                self.slot_value(slot, rec["returns"][position]),
+            )
+
+    def with_values(self, values: array.array) -> "SelfplaySamples":
+        """Same slots, per-slot value targets replaced."""
+        return SelfplaySamples(self.corpus, self.indices_, values)
+
+    def subset(self, indices: array.array) -> "SelfplaySamples":
+        """A view of the given slots, in the given order."""
+        values = None
+        if self._values is not None:
+            values = array.array("d", (self._values[i] for i in indices))
+        return SelfplaySamples(self.corpus, indices, values)
+
+    def repeat_slots(self, slots: Sequence[int]) -> "SelfplaySamples":
+        """Append repeats of the given slots (expert-row mixing)."""
+        base = self.indices_
+        if base is None:
+            base = array.array("i", range(len(self)))
+        added = array.array("i", (int(base[s]) for s in slots))
+        values = None
+        if self._values is not None:
+            values = self._values + array.array(
+                "d", (self._values[s] for s in slots)
+            )
+        return SelfplaySamples(self.corpus, base + added, values)
+
+    def expert_flags(self) -> array.array:
+        """Per-slot ``source == 'expert'`` flags, slot-ordered."""
+        base = self.corpus.expert_flags()
+        if self.indices_ is None:
+            return base
+        return array.array("b", (base[i] for i in self.indices_))
+
+    def filter_expert(self) -> "SelfplaySamples":
+        """A view of only the expert-source slots, in slot order."""
+        flags = self.expert_flags()
+        return self.subset(
+            array.array("i", (i for i, flag in enumerate(flags) if flag))
+        )
+
+    def decisions(self) -> "DecisionView":
+        return DecisionView(self)
+
+    def to_list(self) -> List[Tuple[Dict[str, Any], float]]:
+        """Materialize every slot (the lever paths that need full RAM)."""
+        return [self[i] for i in range(len(self))]
+
+
+class DecisionView(Sequence[Dict[str, Any]]):
+    """The decision dicts of a :class:`SelfplaySamples`, still lazy (#96)."""
+
+    def __init__(self, samples: SelfplaySamples) -> None:
+        self._samples = samples
+
+    def __len__(self) -> int:
+        return len(self._samples)
+
+    def __getitem__(self, item: Any) -> Any:
+        if isinstance(item, slice):
+            return [self[i] for i in range(*item.indices(len(self)))]
+        return self._samples[item][0]
+
+    def __iter__(self) -> Iterable[Dict[str, Any]]:
+        return (d for d, _ in self._samples)
 
 
 def load_selfplay(
@@ -178,6 +549,7 @@ def train_epochs(
     probe: Optional[OppDeckProbe] = None,
     probe_opt: Optional[torch.optim.Optimizer] = None,
     opp_deck_weight: float = 1.0,
+    stream_block: int = STREAM_BLOCK,
 ) -> Dict[str, float]:
     """Minibatch passes over ``samples``; returns the last epoch's means.
 
@@ -189,22 +561,38 @@ def train_epochs(
     alongside on the same rows: its own optimizer and parameters, so the
     base loss, gradients and clipping are unchanged and its stats join
     the returned means (``opp_deck_*`` keys).
+
+    Over a :class:`SelfplaySamples` view the pass streams: one block of
+    ``stream_block`` slots' games is parsed at a time (``_train_epochs_streamed``),
+    so the full-length epoch never holds every decision parsed. A plain
+    list keeps the materialized path byte for byte.
     """
     if not samples:
         raise ValueError("no self-play decisions to train on")
     if weights is not None and len(weights) != len(samples):
         raise ValueError("weights length must match samples")
+    if isinstance(samples, SelfplaySamples):
+        return _train_epochs_streamed(
+            net,
+            opt,
+            samples,
+            epochs=epochs,
+            batch=batch,
+            value_coef=value_coef,
+            seed=seed,
+            log=log,
+            weights=weights,
+            probe=probe,
+            probe_opt=probe_opt,
+            opp_deck_weight=opp_deck_weight,
+            stream_block=stream_block,
+        )
     rng = random.Random(seed)
     order = list(range(len(samples)))
     net.train()
     means: Dict[str, float] = {}
     for epoch in range(epochs):
-        if weights is not None:
-            order = rng.choices(
-                range(len(samples)), weights=weights, k=len(samples)
-            )
-        else:
-            rng.shuffle(order)
+        order = _epoch_draw(rng, len(samples), weights, order)
         totals: Dict[str, float] = {}
         n = 0
         for start in range(0, len(order), batch):
@@ -237,6 +625,125 @@ def train_epochs(
     return means
 
 
+def _epoch_draw(
+    rng: random.Random,
+    n: int,
+    weights: Optional[Sequence[float]],
+    order: array.array,
+) -> array.array:
+    """One epoch's slot sequence, drawing exactly as the list path draws.
+
+    Weighted mode redraws ``n`` slots with replacement; uniform mode
+    shuffles the carried ``order`` in place, so consecutive epochs
+    permute the previous permutation (the materialized path's behavior).
+    The streamed path consumes the same rng calls, so a given seed draws
+    the same slots either way.
+    """
+    if weights is not None:
+        return array.array("i", rng.choices(range(n), weights=weights, k=n))
+    rng.shuffle(order)
+    return order
+
+
+def _train_epochs_streamed(
+    net: ForgePointerNet,
+    opt: torch.optim.Optimizer,
+    samples: SelfplaySamples,
+    epochs: int,
+    batch: int,
+    value_coef: float,
+    seed: int,
+    log: Optional[List[Dict[str, Any]]],
+    weights: Optional[Sequence[float]],
+    probe: Optional[OppDeckProbe],
+    probe_opt: Optional[torch.optim.Optimizer],
+    opp_deck_weight: float,
+    stream_block: int,
+) -> Dict[str, float]:
+    """``train_epochs`` over a lazy view, one block of games in RAM.
+
+    The epoch's slot sequence is drawn exactly as the materialized path
+    draws it (same rng calls, same seed, same slots), then served in
+    blocks of ``stream_block`` slots: a block's games are parsed once,
+    trained in the draw's within-block order, and dropped, so the
+    full-length epoch runs with only one block's decisions in RAM.
+    Blocks serve in pool order, so with more than one block the epoch
+    differs from one global shuffle only in cross-block interleaving
+    (the bounded-buffer compromise ``bc_epochs`` already made, #96);
+    the drawn multiset and the count of optimizer steps are unchanged.
+    """
+    n = len(samples)
+    corpus = samples.corpus
+    rng = random.Random(seed)
+    order = array.array("i", range(n))
+    net.train()
+    means: Dict[str, float] = {}
+    for epoch in range(epochs):
+        order = _epoch_draw(rng, n, weights, order)
+        sequence = np.asarray(order, dtype=np.int64)
+        block = max(1, stream_block)
+        n_blocks = max(1, -(-n // block))
+        print(
+            f"SELFTRAIN: epoch {epoch + 1}/{epochs} slots={n}"
+            f" blocks={n_blocks} maxrss={_maxrss_mb()}MB",
+            flush=True,
+        )
+        totals: Dict[str, float] = {}
+        batches = 0
+        for b in range(n_blocks):
+            lo = b * block
+            hi = min(lo + block, n)
+            members = sequence[(sequence >= lo) & (sequence < hi)].tolist()
+            if not members:
+                continue
+            held: Dict[int, Dict[str, Any]] = {}
+            geo: Dict[int, Tuple[int, int]] = {}
+            for slot in members:
+                game, position = corpus.game_of(samples.corpus_index(slot))
+                geo[slot] = (game, position)
+                if game not in held:
+                    held[game] = corpus.game(game)
+            for start in range(0, len(members), batch):
+                chunk = []
+                for slot in members[start : start + batch]:
+                    game, position = geo[slot]
+                    rec = held[game]
+                    chunk.append(
+                        (
+                            rec["decisions"][position],
+                            samples.slot_value(slot, rec["returns"][position]),
+                        )
+                    )
+                steps = [net.distill(d) for d, _ in chunk]
+                loss, stats = distill_loss(
+                    steps, [r for _, r in chunk], value_coef
+                )
+                opt.zero_grad()
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(net.parameters(), 1.0)
+                opt.step()
+                if probe is not None and probe_opt is not None:
+                    aux, aux_stats = opp_deck_loss(
+                        probe, [d for d, _ in chunk], opp_deck_weight
+                    )
+                    if aux is not None:
+                        probe_opt.zero_grad()
+                        aux.backward()
+                        torch.nn.utils.clip_grad_norm_(
+                            probe.parameters(), 1.0
+                        )
+                        probe_opt.step()
+                    for k, v in aux_stats.items():
+                        totals[k] = totals.get(k, 0.0) + v
+                for k, v in stats.items():
+                    totals[k] = totals.get(k, 0.0) + v
+                batches += 1
+        means = {k: v / batches for k, v in totals.items()}
+        if log is not None:
+            log.append({"epoch": epoch, **means})
+    return means
+
+
 def apply_expert_weight(
     weights: Optional[List[float]],
     samples: Sequence[Tuple[Dict[str, Any], float]],
@@ -251,10 +758,14 @@ def apply_expert_weight(
     """
     if expert_weight == 1.0:
         return weights
-    factors = [
-        expert_weight if sample_source(d) == "expert" else 1.0
-        for d, _ in samples
-    ]
+    flags = getattr(samples, "expert_flags", None)
+    if flags is not None:
+        factors = [expert_weight if flag else 1.0 for flag in flags()]
+    else:
+        factors = [
+            expert_weight if sample_source(d) == "expert" else 1.0
+            for d, _ in samples
+        ]
     if weights is None:
         return factors
     return [w * f for w, f in zip(weights, factors)]
@@ -308,9 +819,15 @@ def mix_expert_rows(
     if frac >= 1.0:
         raise ValueError("expert-mix-frac must be below 1.0")
     meta: Dict[str, Any] = {"expert_mix_frac": frac}
-    expert = [
-        i for i, (d, _) in enumerate(samples) if sample_source(d) == "expert"
-    ]
+    if isinstance(samples, SelfplaySamples):
+        expert = array.array(
+            "i", (i for i, flag in enumerate(samples.expert_flags()) if flag)
+        )
+    else:
+        expert = [
+            i for i, (d, _) in enumerate(samples)
+            if sample_source(d) == "expert"
+        ]
     if not expert:
         meta["expert_mix_skipped"] = "no expert rows"
         return samples, [], meta
@@ -322,7 +839,9 @@ def mix_expert_rows(
     meta["expert_rows_final"] = len(expert) + max(extra, 0)
     if extra <= 0:
         return samples, [], meta
-    fill = [expert[i % len(expert)] for i in range(extra)]
+    fill = [int(expert[i % len(expert)]) for i in range(extra)]
+    if isinstance(samples, SelfplaySamples):
+        return samples.repeat_slots(fill), fill, meta
     return samples + [samples[i] for i in fill], fill, meta
 
 
@@ -351,9 +870,20 @@ def blend_value_targets(
     if blend >= 1.0:
         raise ValueError("value-target-blend must be below 1.0")
     frozen = copy.deepcopy(net).eval()
-    blended: List[Tuple[Dict[str, Any], float]] = []
     rows = 0
     with torch.no_grad():
+        if isinstance(samples, SelfplaySamples):
+            values = array.array("d")
+            for d, z in samples:
+                if sample_source(d) == "expert":
+                    values.append(z)
+                    continue
+                v = float(frozen.distill(d).value)
+                values.append((1.0 - blend) * z + blend * v)
+                rows += 1
+            meta = {"value_target_blend": blend, "value_target_rows": rows}
+            return samples.with_values(values), meta
+        blended: List[Tuple[Dict[str, Any], float]] = []
         for d, z in samples:
             if sample_source(d) == "expert":
                 blended.append((d, z))
@@ -392,6 +922,27 @@ def search_value_targets(
     """
     if not enabled:
         return None
+    if isinstance(samples, SelfplaySamples):
+        values = array.array("d")
+        rows = 0
+        fallback = 0
+        for d, z in samples:
+            raw = d.get("root_value")
+            if not isinstance(raw, (int, float)):
+                raw = d.get("rootValue")
+            if sample_source(d) != "expert" and isinstance(raw, (int, float)):
+                values.append(float(raw))
+                rows += 1
+            else:
+                values.append(z)
+                if sample_source(d) != "expert":
+                    fallback += 1
+        meta = {
+            "value_source": "search",
+            "value_search_rows": rows,
+            "value_source_fallback": fallback,
+        }
+        return samples.with_values(values), meta
     swapped: List[Tuple[Dict[str, Any], float]] = []
     rows = 0
     fallback = 0
@@ -609,10 +1160,16 @@ def carve_holdout_indexed(
     """
     n = int(len(samples) * frac)
     n = min(n, len(samples) // 2) if samples else 0
+    rng = random.Random(seed)
+    idx = set(rng.sample(range(len(samples)), n)) if n > 0 else set()
+    if isinstance(samples, SelfplaySamples):
+        hold_idx = array.array("i", sorted(idx))
+        train_idx = array.array(
+            "i", (i for i in range(len(samples)) if i not in idx)
+        )
+        return samples.subset(train_idx), samples.subset(hold_idx), train_idx
     if n <= 0:
         return list(samples), [], list(range(len(samples)))
-    rng = random.Random(seed)
-    idx = set(rng.sample(range(len(samples)), n))
     return (
         [s for i, s in enumerate(samples) if i not in idx],
         [samples[i] for i in sorted(idx)],
@@ -684,9 +1241,21 @@ def holdout_loss(
     vturn: Dict[str, float] = {}
     nturn: Dict[str, int] = {}
     n = 0
+
+    def chunks() -> Iterable[Sequence[Tuple[Dict[str, Any], float]]]:
+        if isinstance(samples, SelfplaySamples):
+            iterator = iter(samples)
+            while True:
+                chunk = list(islice(iterator, batch))
+                if not chunk:
+                    return
+                yield chunk
+        else:
+            for start in range(0, len(samples), batch):
+                yield samples[start : start + batch]
+
     with torch.no_grad():
-        for start in range(0, len(samples), batch):
-            chunk = samples[start : start + batch]
+        for chunk in chunks():
             steps = [net.distill(d) for d, _ in chunk]
             _, stats = distill_loss(steps, [r for _, r in chunk], value_coef)
             for k, v in stats.items():
@@ -742,8 +1311,22 @@ def save_checkpoint(
 
 def run(args: argparse.Namespace) -> Dict[str, Any]:
     torch.manual_seed(args.seed)
-    games = load_selfplay(args.data, args.buffer_games)
-    samples = flatten(games)
+    materialized = args.value_target_nstep > 0 or args.value_td_lambda > 0
+    if materialized:
+        # The n-step / TD(lam) levers need every buffered state addressable
+        # at once (state_lookup over the whole buffer), so they keep the
+        # materialized load path and its full-buffer RAM cost (#96).
+        games = load_selfplay(args.data, args.buffer_games)
+        samples: Any = flatten(games)
+    else:
+        corpus = SelfplayCorpus(args.data, args.buffer_games)
+        games = None
+        samples = SelfplaySamples(corpus)
+        print(
+            f"SELFCORPUS: games={corpus.games} decisions={len(samples)}"
+            f" maxrss={_maxrss_mb()}MB",
+            flush=True,
+        )
     traj: List[Tuple[int, int]] = []
     state_lookup: Dict[Tuple[int, int], Dict[str, Any]] = {}
     if args.value_target_nstep > 0 or args.value_td_lambda > 0:
@@ -908,6 +1491,7 @@ def run(args: argparse.Namespace) -> Dict[str, Any]:
             probe=probe,
             probe_opt=probe_opt,
             opp_deck_weight=args.opp_deck_weight,
+            stream_block=args.stream_block,
         )
         epochs_left -= seg
     value_td_online_meta: Dict[str, Any] = {}
@@ -920,9 +1504,14 @@ def run(args: argparse.Namespace) -> Dict[str, Any]:
     meta: Dict[str, Any] = {
         "phase": "selfplay",
         "init": str(args.init) if args.init is not None else None,
-        "buffer_games": len(games),
+        "buffer_games": (
+            len(games) if materialized else corpus.games
+        ),
         "decisions": len(samples),
-        "selfplay_games_total": parent_games + len(games),
+        "selfplay_games_total": parent_games
+        + (len(games) if materialized else corpus.games),
+        "stream_mode": not materialized,
+        "stream_block": args.stream_block if not materialized else None,
         "epochs": args.epochs,
         "holdout_frac": args.holdout_frac,
         "holdout_examples": len(holdout),
@@ -937,19 +1526,33 @@ def run(args: argparse.Namespace) -> Dict[str, Any]:
         **value_td_meta,
         **value_blend_meta,
         **value_td_online_meta,
-        "expert_samples": sum(
-            1 for d, _ in train_samples if sample_source(d) == "expert"
+        "expert_samples": (
+            sum(train_samples.expert_flags())
+            if isinstance(train_samples, SelfplaySamples)
+            else sum(
+                1 for d, _ in train_samples if sample_source(d) == "expert"
+            )
         ),
         "secs": round(time.time() - t0, 1),
         "history": history,
         **{f"final_{k}": round(v, 5) for k, v in stats.items()},
     }
-    expert_holdout = [s for s in holdout if sample_source(s[0]) == "expert"]
+    expert_holdout = (
+        holdout.filter_expert()
+        if isinstance(holdout, SelfplaySamples)
+        else [s for s in holdout if sample_source(s[0]) == "expert"]
+    )
     imitation: Optional[Dict[str, Any]] = None
     if args.imitation_epochs > 0:
-        expert_train = [
-            (d, r) for d, r in train_samples if sample_source(d) == "expert"
-        ]
+        expert_train = (
+            train_samples.filter_expert()
+            if isinstance(train_samples, SelfplaySamples)
+            else [
+                (d, r)
+                for d, r in train_samples
+                if sample_source(d) == "expert"
+            ]
+        )
         if not expert_train:
             imitation = {
                 "epochs": args.imitation_epochs,
@@ -985,6 +1588,7 @@ def run(args: argparse.Namespace) -> Dict[str, Any]:
                 probe=probe,
                 probe_opt=probe_opt,
                 opp_deck_weight=args.opp_deck_weight,
+                stream_block=args.stream_block,
             )
             if args.imitation_lr_scale != 1.0:
                 for group in opt.param_groups:
@@ -1012,8 +1616,13 @@ def run(args: argparse.Namespace) -> Dict[str, Any]:
     if probe is not None:
         meta["opp_deck_weight"] = args.opp_deck_weight
         meta["opp_deck_probe_holdout"] = opp_deck_eval(
-            probe, [d for d, _ in holdout]
+            probe,
+            holdout.decisions()
+            if isinstance(holdout, SelfplaySamples)
+            else [d for d, _ in holdout],
         )
+    if not materialized:
+        corpus.close()
     save_checkpoint(net, opt, args.out, meta)
     if args.onnx:
         from manamind.models.forge_pointer_onnx import export
@@ -1177,6 +1786,16 @@ def build_parser() -> argparse.ArgumentParser:
             " standalone history-only diagnostic head with its own"
             " optimizer, so 0 disables it and any positive value leaves"
             " the base training unchanged."
+        ),
+    )
+    ap.add_argument(
+        "--stream-block",
+        type=int,
+        default=STREAM_BLOCK,
+        help=(
+            "streaming mode: max decisions held parsed per training block"
+            " (the full buffer is still trained every epoch; blocks only"
+            " bound RAM, #96)"
         ),
     )
     ap.add_argument("--seed", type=int, default=0)
