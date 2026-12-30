@@ -10,7 +10,6 @@ materialized path draws. These tests pin the equivalence.
 import gzip
 import json
 import random
-import shutil
 from array import array
 from pathlib import Path
 
@@ -85,7 +84,9 @@ BLOCK = {
 }
 
 
-def _game(seed: int, source: str = None, root: float = None, deck: str = None) -> dict:
+def _game(
+    seed: int, source: str = None, root: float = None, deck: str = None
+) -> dict:
     decisions = []
     for base in (PRIORITY, ATTACK, BLOCK):
         d = {**base}
@@ -150,7 +151,7 @@ def test_corpus_keeps_newest_buffer_games(tmp_path):
 
 
 def test_gz_decompress_reuse_and_dedup(tmp_path):
-    """One-time plain sibling; later runs reuse it; the .gz never counts twice."""
+    """One-time plain sibling, reused; the .gz never counts twice."""
     data = _corpus_dir(tmp_path)
     assert [f.name for f in selfplay_files([data])] == ["buf.jsonl.gz"]
     corpus = SelfplayCorpus([data], 100)
@@ -246,18 +247,38 @@ def test_streamed_single_block_equals_the_list_path(tmp_path):
     net_a, opt_a, probe_a, probe_opt_a = _tiny_train_args()
     torch.manual_seed(9)
     net_b, opt_b, probe_b, probe_opt_b = _tiny_train_args()
-    weights_a = apply_expert_weight(kl_weights(net_a, listed, 0.01), listed, 2.0)
-    weights_b = apply_expert_weight(kl_weights(net_b, viewed, 0.01), viewed, 2.0)
+    weights_a = apply_expert_weight(
+        kl_weights(net_a, listed, 0.01), listed, 2.0
+    )
+    weights_b = apply_expert_weight(
+        kl_weights(net_b, viewed, 0.01), viewed, 2.0
+    )
     assert weights_a == weights_b
     hist_a, hist_b = [], []
     stats_a = train_epochs(
-        net_a, opt_a, listed, epochs=2, batch=4, seed=13, log=hist_a,
-        weights=weights_a, probe=probe_a, probe_opt=probe_opt_a,
+        net_a,
+        opt_a,
+        listed,
+        epochs=2,
+        batch=4,
+        seed=13,
+        log=hist_a,
+        weights=weights_a,
+        probe=probe_a,
+        probe_opt=probe_opt_a,
         opp_deck_weight=0.5,
     )
     stats_b = train_epochs(
-        net_b, opt_b, viewed, epochs=2, batch=4, seed=13, log=hist_b,
-        weights=weights_b, probe=probe_b, probe_opt=probe_opt_b,
+        net_b,
+        opt_b,
+        viewed,
+        epochs=2,
+        batch=4,
+        seed=13,
+        log=hist_b,
+        weights=weights_b,
+        probe=probe_b,
+        probe_opt=probe_opt_b,
         opp_deck_weight=0.5,
     )
     assert stats_a == stats_b
@@ -286,9 +307,9 @@ def test_kl_and_holdout_match_between_paths(tmp_path):
     weights_list = kl_weights(net, listed, eps=0.01)
     weights_view = kl_weights(net, viewed, eps=0.01)
     assert weights_list == weights_view
-    assert apply_expert_weight(weights_list, listed, 2.0) == apply_expert_weight(
-        weights_view, viewed, 2.0
-    )
+    assert apply_expert_weight(
+        weights_list, listed, 2.0
+    ) == apply_expert_weight(weights_view, viewed, 2.0)
     assert apply_seat_weight(None, listed, 2.0, 0.5) == apply_seat_weight(
         None, viewed, 2.0, 0.5
     )
@@ -300,10 +321,13 @@ def test_kl_and_holdout_match_between_paths(tmp_path):
 
 
 def test_value_levers_and_mix_match_between_paths(tmp_path):
-    """Search/blend/mix results equal the materialized path's, slot for slot."""
+    """Search/blend/mix results equal the materialized path's values."""
     # a fixture with few expert rows so mix_expert_rows must append copies
     data = _corpus_dir(tmp_path)
-    games = [json.loads(line) for line in gzip.open(next(data.glob("*.jsonl.gz")), "rt")]
+    games = [
+        json.loads(line)
+        for line in gzip.open(next(data.glob("*.jsonl.gz")), "rt")
+    ]
     games[1]["decisions"][0]["source"] = "expert"
     games[1]["decisions"][2]["source"] = "expert"
     for g in games[2:]:
@@ -342,9 +366,23 @@ def test_run_streamed_end_to_end(tmp_path):
     out = tmp_path / "out"
     args = build_parser().parse_args(
         [
-            "--data", str(data), "--out", str(out), "--epochs", "1",
-            "--batch", "4", "--seed", "0", "--kl-weighted", "--kl-eps",
-            "0.01", "--expert-policy-weight", "2.0", "--imitation-epochs", "1",
+            "--data",
+            str(data),
+            "--out",
+            str(out),
+            "--epochs",
+            "1",
+            "--batch",
+            "4",
+            "--seed",
+            "0",
+            "--kl-weighted",
+            "--kl-eps",
+            "0.01",
+            "--expert-policy-weight",
+            "2.0",
+            "--imitation-epochs",
+            "1",
             "--onnx",
         ]
     )
@@ -365,8 +403,18 @@ def test_run_materialized_lever_path_still_works(tmp_path):
     out = tmp_path / "out"
     args = build_parser().parse_args(
         [
-            "--data", str(data), "--out", str(out), "--epochs", "1",
-            "--batch", "4", "--seed", "0", "--value-target-nstep", "1",
+            "--data",
+            str(data),
+            "--out",
+            str(out),
+            "--epochs",
+            "1",
+            "--batch",
+            "4",
+            "--seed",
+            "0",
+            "--value-target-nstep",
+            "1",
         ]
     )
     meta = run(args)

@@ -145,14 +145,6 @@ def selfplay_files(paths: Sequence[Path]) -> List[Path]:
     ]
 
 
-def _maxrss_mb() -> int:
-    """Peak RSS so far, in MiB, for the streaming log lines (#96)."""
-    try:
-        return int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024)
-    except (AttributeError, OSError, ValueError):
-        return -1
-
-
 class SelfplayCorpus:
     """Lazy, re-iterable view of the self-play replay buffer (#96).
 
@@ -199,9 +191,7 @@ class SelfplayCorpus:
         # carry the source's timestamps over so the plain sibling sorts
         # exactly where its .gz did.
         cutoff = (
-            total_games - buffer_games
-            if 0 < buffer_games < total_games
-            else 0
+            total_games - buffer_games if 0 < buffer_games < total_games else 0
         )
         self._plain: List[Optional[Path]] = []
         before = 0
@@ -563,7 +553,8 @@ def train_epochs(
     the returned means (``opp_deck_*`` keys).
 
     Over a :class:`SelfplaySamples` view the pass streams: one block of
-    ``stream_block`` slots' games is parsed at a time (``_train_epochs_streamed``),
+    ``stream_block`` slots' games is parsed at a time
+    (``_train_epochs_streamed``),
     so the full-length epoch never holds every decision parsed. A plain
     list keeps the materialized path byte for byte.
     """
@@ -729,9 +720,7 @@ def _train_epochs_streamed(
                     if aux is not None:
                         probe_opt.zero_grad()
                         aux.backward()
-                        torch.nn.utils.clip_grad_norm_(
-                            probe.parameters(), 1.0
-                        )
+                        torch.nn.utils.clip_grad_norm_(probe.parameters(), 1.0)
                         probe_opt.step()
                     for k, v in aux_stats.items():
                         totals[k] = totals.get(k, 0.0) + v
@@ -825,7 +814,8 @@ def mix_expert_rows(
         )
     else:
         expert = [
-            i for i, (d, _) in enumerate(samples)
+            i
+            for i, (d, _) in enumerate(samples)
             if sample_source(d) == "expert"
         ]
     if not expert:
@@ -1504,9 +1494,7 @@ def run(args: argparse.Namespace) -> Dict[str, Any]:
     meta: Dict[str, Any] = {
         "phase": "selfplay",
         "init": str(args.init) if args.init is not None else None,
-        "buffer_games": (
-            len(games) if materialized else corpus.games
-        ),
+        "buffer_games": (len(games) if materialized else corpus.games),
         "decisions": len(samples),
         "selfplay_games_total": parent_games
         + (len(games) if materialized else corpus.games),
@@ -1617,9 +1605,11 @@ def run(args: argparse.Namespace) -> Dict[str, Any]:
         meta["opp_deck_weight"] = args.opp_deck_weight
         meta["opp_deck_probe_holdout"] = opp_deck_eval(
             probe,
-            holdout.decisions()
-            if isinstance(holdout, SelfplaySamples)
-            else [d for d, _ in holdout],
+            (
+                holdout.decisions()
+                if isinstance(holdout, SelfplaySamples)
+                else [d for d, _ in holdout]
+            ),
         )
     if not materialized:
         corpus.close()
