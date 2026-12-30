@@ -38,7 +38,17 @@ import shutil
 import time
 from itertools import islice
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import (
+    Any,
+    Dict,
+    Iterable,
+    Iterator,
+    List,
+    Optional,
+    Sequence,
+    Tuple,
+    Union,
+)
 
 import numpy as np
 import torch
@@ -290,7 +300,10 @@ class SelfplayCorpus:
     def _handle(self, file_index: int) -> Any:
         fh = self._fhs[file_index]
         if fh is None:
-            fh = self._fhs[file_index] = self._plain[file_index].open("rb")
+            path = self._plain[file_index]
+            if path is None:
+                raise RuntimeError("corpus file not decompressed")
+            fh = self._fhs[file_index] = path.open("rb")
         return fh
 
     def game(self, index: int) -> Dict[str, Any]:
@@ -299,7 +312,7 @@ class SelfplayCorpus:
             return self._game_cache
         fh = self._handle(self._file_of[index])
         fh.seek(self._offsets[index])
-        rec = json.loads(fh.readline())
+        rec: Dict[str, Any] = json.loads(fh.readline())
         self._cached_game = index
         self._game_cache = rec
         return rec
@@ -370,12 +383,12 @@ class SelfplaySamples(Sequence[Tuple[Dict[str, Any], float]]):
     def corpus_index(self, slot: int) -> int:
         if self.indices_ is None:
             return slot
-        return self.indices_[slot]
+        return int(self.indices_[slot])
 
     def slot_value(self, slot: int, recorded: float) -> float:
         if self._values is None:
             return recorded
-        return self._values[slot]
+        return float(self._values[slot])
 
     def __getitem__(self, item: Any) -> Any:
         if isinstance(item, slice):
@@ -383,9 +396,9 @@ class SelfplaySamples(Sequence[Tuple[Dict[str, Any], float]]):
         decision, recorded = self.corpus.sample(self.corpus_index(item))
         return decision, self.slot_value(item, recorded)
 
-    def __iter__(self) -> Iterable[Tuple[Dict[str, Any], float]]:
+    def __iter__(self) -> Iterator[Tuple[Dict[str, Any], float]]:
         current = -1
-        rec: Optional[Dict[str, Any]] = None
+        rec: Dict[str, Any] = {}
         for slot in range(len(self)):
             game, position = self.corpus.game_of(self.corpus_index(slot))
             if game != current:
@@ -456,8 +469,12 @@ class DecisionView(Sequence[Dict[str, Any]]):
             return [self[i] for i in range(*item.indices(len(self)))]
         return self._samples[item][0]
 
-    def __iter__(self) -> Iterable[Dict[str, Any]]:
+    def __iter__(self) -> Iterator[Dict[str, Any]]:
         return (d for d, _ in self._samples)
+
+
+# A materialized sample list or the streaming view over it (#177).
+SampleSeq = Union[List[Tuple[Dict[str, Any], float]], "SelfplaySamples"]
 
 
 def load_selfplay(
@@ -579,7 +596,7 @@ def train_epochs(
             stream_block=stream_block,
         )
     rng = random.Random(seed)
-    order = list(range(len(samples)))
+    order: Union[array.array, List[int]] = list(range(len(samples)))
     net.train()
     means: Dict[str, float] = {}
     for epoch in range(epochs):
@@ -620,8 +637,8 @@ def _epoch_draw(
     rng: random.Random,
     n: int,
     weights: Optional[Sequence[float]],
-    order: array.array,
-) -> array.array:
+    order: Union[array.array, List[int]],
+) -> Union[array.array, List[int]]:
     """One epoch's slot sequence, drawing exactly as the list path draws.
 
     Weighted mode redraws ``n`` slots with replacement; uniform mode
@@ -666,7 +683,7 @@ def _train_epochs_streamed(
     n = len(samples)
     corpus = samples.corpus
     rng = random.Random(seed)
-    order = array.array("i", range(n))
+    order: Union[array.array, List[int]] = array.array("i", range(n))
     net.train()
     means: Dict[str, float] = {}
     for epoch in range(epochs):
@@ -788,9 +805,9 @@ def apply_seat_weight(
 
 
 def mix_expert_rows(
-    samples: List[Tuple[Dict[str, Any], float]],
+    samples: SampleSeq,
     frac: float,
-) -> Tuple[List[Tuple[Dict[str, Any], float]], List[int], Dict[str, Any]]:
+) -> Tuple[SampleSeq, List[int], Dict[str, Any]]:
     """Replay expert-source rows up to ``frac`` of the training pool (#96).
 
     The queued buffer-mixing lever: expert rows' value labels are real
@@ -808,6 +825,7 @@ def mix_expert_rows(
     if frac >= 1.0:
         raise ValueError("expert-mix-frac must be below 1.0")
     meta: Dict[str, Any] = {"expert_mix_frac": frac}
+    expert: Union[array.array, List[int]]
     if isinstance(samples, SelfplaySamples):
         expert = array.array(
             "i", (i for i, flag in enumerate(samples.expert_flags()) if flag)
@@ -837,9 +855,9 @@ def mix_expert_rows(
 
 def blend_value_targets(
     net: ForgePointerNet,
-    samples: List[Tuple[Dict[str, Any], float]],
+    samples: SampleSeq,
     blend: float,
-) -> Optional[Tuple[List[Tuple[Dict[str, Any], float]], Dict[str, Any]]]:
+) -> Optional[Tuple[SampleSeq, Dict[str, Any]]]:
     """Blend each self-play row's value target with a frozen net's value (#96).
 
     The value-target lever: self-play rows' recorded outcomes are the
@@ -886,9 +904,9 @@ def blend_value_targets(
 
 
 def search_value_targets(
-    samples: List[Tuple[Dict[str, Any], float]],
+    samples: SampleSeq,
     enabled: bool,
-) -> Optional[Tuple[List[Tuple[Dict[str, Any], float]], Dict[str, Any]]]:
+) -> Optional[Tuple[SampleSeq, Dict[str, Any]]]:
     """Swap self-play rows' value target to the search's root value (#96).
 
     The search-derived value-target lever: ``ForgeSearchResult.rootValue``
@@ -957,7 +975,7 @@ def search_value_targets(
 
 def nstep_value_targets(
     net: ForgePointerNet,
-    samples: List[Tuple[Dict[str, Any], float]],
+    samples: SampleSeq,
     traj: Sequence[Tuple[int, int]],
     state_lookup: Dict[Tuple[int, int], Dict[str, Any]],
     nstep: int,
@@ -1025,7 +1043,7 @@ def nstep_value_targets(
 
 def td_lambda_value_targets(
     net: ForgePointerNet,
-    samples: List[Tuple[Dict[str, Any], float]],
+    samples: SampleSeq,
     traj: Sequence[Tuple[int, int]],
     state_lookup: Dict[Tuple[int, int], Dict[str, Any]],
     lam: float,
@@ -1135,14 +1153,10 @@ HOLDOUT_FRAC = 0.1
 
 
 def carve_holdout_indexed(
-    samples: List[Tuple[Dict[str, Any], float]],
+    samples: SampleSeq,
     frac: float,
     seed: int,
-) -> Tuple[
-    List[Tuple[Dict[str, Any], float]],
-    List[Tuple[Dict[str, Any], float]],
-    List[int],
-]:
+) -> Tuple[SampleSeq, SampleSeq, List[int]]:
     """``carve_holdout`` that also returns the train pool's flat indices.
 
     The n-step value-target lever maps each train row back to its
@@ -1157,7 +1171,11 @@ def carve_holdout_indexed(
         train_idx = array.array(
             "i", (i for i in range(len(samples)) if i not in idx)
         )
-        return samples.subset(train_idx), samples.subset(hold_idx), train_idx
+        return (
+            samples.subset(train_idx),
+            samples.subset(hold_idx),
+            list(train_idx),
+        )
     if n <= 0:
         return list(samples), [], list(range(len(samples)))
     return (
@@ -1168,12 +1186,10 @@ def carve_holdout_indexed(
 
 
 def carve_holdout(
-    samples: List[Tuple[Dict[str, Any], float]],
+    samples: SampleSeq,
     frac: float,
     seed: int,
-) -> Tuple[
-    List[Tuple[Dict[str, Any], float]], List[Tuple[Dict[str, Any], float]]
-]:
+) -> Tuple[SampleSeq, SampleSeq]:
     """Split samples into ``(train, holdout)`` deterministically (#96).
 
     The holdout is drawn at random with ``seed`` so a run is reproducible,
@@ -1320,6 +1336,8 @@ def run(args: argparse.Namespace) -> Dict[str, Any]:
     traj: List[Tuple[int, int]] = []
     state_lookup: Dict[Tuple[int, int], Dict[str, Any]] = {}
     if args.value_target_nstep > 0 or args.value_td_lambda > 0:
+        if games is None:
+            raise RuntimeError("value-target path requires materialized games")
         for gi, game in enumerate(games):
             for si, decision in enumerate(game["decisions"]):
                 traj.append((gi, si))
@@ -1401,7 +1419,7 @@ def run(args: argparse.Namespace) -> Dict[str, Any]:
         if nstepped is not None:
             train_samples, value_nstep_meta = nstepped
     value_td_meta: Dict[str, Any] = {}
-    td_base: Optional[List[Tuple[Dict[str, Any], float]]] = None
+    td_base: Optional[SampleSeq] = None
     if args.value_td_lambda > 0:
         td_base = train_samples
         td = td_lambda_value_targets(
@@ -1494,10 +1512,10 @@ def run(args: argparse.Namespace) -> Dict[str, Any]:
     meta: Dict[str, Any] = {
         "phase": "selfplay",
         "init": str(args.init) if args.init is not None else None,
-        "buffer_games": (len(games) if materialized else corpus.games),
+        "buffer_games": (len(games) if games is not None else corpus.games),
         "decisions": len(samples),
         "selfplay_games_total": parent_games
-        + (len(games) if materialized else corpus.games),
+        + (len(games) if games is not None else corpus.games),
         "stream_mode": not materialized,
         "stream_block": args.stream_block if not materialized else None,
         "epochs": args.epochs,
