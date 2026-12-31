@@ -422,3 +422,31 @@ def test_run_materialized_lever_path_still_works(tmp_path):
     assert meta["value_target_nstep"] == 1
     assert meta["buffer_games"] == 6
     assert (out / "last.pt").exists()
+
+
+def test_validate_decision_shapes_names_the_record():
+    """Malformed decisions raise a pinpointed ValueError, not a crash (#96)."""
+    from manamind.training.train_selfplay import validate_decision_shapes
+
+    validate_decision_shapes({"battlefield": []}, "buf.jsonl line 3", 0)
+    with pytest.raises(ValueError, match="line 3 decision #1: str"):
+        validate_decision_shapes("nope", "buf.jsonl line 3", 1)
+    with pytest.raises(ValueError, match=r"battlefield\[1\].*str"):
+        validate_decision_shapes(
+            {"battlefield": [{"name": "x"}, "Forest"]},
+            "buf.jsonl line 3",
+            0,
+        )
+    with pytest.raises(ValueError, match=r"hand is int, not a list"):
+        validate_decision_shapes({"hand": 5}, "buf.jsonl line 4", 0)
+
+
+def test_corpus_rejects_malformed_card_with_location(tmp_path):
+    """A non-dict card fails at index time with file/line/position (#96)."""
+    path = _corpus_dir(tmp_path) / "buf.jsonl.gz"
+    games = [_game(0)]
+    games[0]["decisions"][0]["battlefield"] = [{"name": "x"}, "Forest"]
+    poisoned = tmp_path / "poison.jsonl.gz"
+    _write_gz(poisoned, games)
+    with pytest.raises(ValueError, match=r"poison\.jsonl line 1 decision"):
+        SelfplayCorpus([path, poisoned], buffer_games=100)
