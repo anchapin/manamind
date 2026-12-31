@@ -441,6 +441,35 @@ def test_validate_decision_shapes_names_the_record():
         validate_decision_shapes({"hand": 5}, "buf.jsonl line 4", 0)
 
 
+def test_validate_decision_shapes_graveyard_names_are_strings():
+    """Graveyard lists encode card-name strings, matching the writer (#96).
+
+    planar-nexus player-view emits ``graveyard: string[]`` and the
+    forge-pointer encode path buckets each entry through ``_names``;
+    the Dec 31 netbody round-1 run died at the validator otherwise.
+    """
+    from manamind.training.train_selfplay import validate_decision_shapes
+
+    validate_decision_shapes(
+        {
+            "battlefield": [{"name": "x"}],
+            "hand": [{"name": "y"}],
+            "graveyard": ["Burst Lightning"],
+            "opp_graveyard": ["Forest"],
+        },
+        "buf.jsonl line 1",
+        4,
+    )
+    with pytest.raises(
+        ValueError, match=r"opp_graveyard\[0\].*card-name string"
+    ):
+        validate_decision_shapes(
+            {"opp_graveyard": [{"name": "x"}]}, "buf.jsonl line 5", 0
+        )
+    with pytest.raises(ValueError, match=r"graveyard is int, not a list"):
+        validate_decision_shapes({"graveyard": 3}, "buf.jsonl line 6", 0)
+
+
 def test_corpus_rejects_malformed_card_with_location(tmp_path):
     """A non-dict card fails at index time with file/line/position (#96)."""
     path = _corpus_dir(tmp_path) / "buf.jsonl.gz"
