@@ -1170,7 +1170,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=3,
         help=(
             "Observation schema of --gate-baseline: 3 legacy, 4 feat1,"
-            " 5 combat (#159)"
+            " 5 combat, 6 net body (#159)"
         ),
     )
     ap.add_argument(
@@ -1179,7 +1179,8 @@ def build_parser() -> argparse.ArgumentParser:
         default=3,
         help="observation packing layout for the TS tools: 3 legacy, "
         "4 = feat1 features (keywords, damage, counters, mana pool), "
-        "5 = combat assignments",
+        "5 = combat assignments, 6 = net body (effective power/"
+        "toughness, persistent counters)",
     )
     ap.add_argument("--epochs", type=int, default=2)
     ap.add_argument("--buffer-games", type=int, default=BUFFER_GAMES)
@@ -1431,10 +1432,10 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         raise SystemExit("--c-scale must be positive")
     if args.flat_rounds < 1:
         raise SystemExit("--flat-rounds must be positive")
-    if args.schema not in (3, 4, 5):
-        raise SystemExit("--schema must be 3, 4 or 5")
-    if args.gate_baseline_schema not in (3, 4, 5):
-        raise SystemExit("--gate-baseline-schema must be 3, 4 or 5")
+    if args.schema not in (3, 4, 5, 6):
+        raise SystemExit("--schema must be 3, 4, 5 or 6")
+    if args.gate_baseline_schema not in (3, 4, 5, 6):
+        raise SystemExit("--gate-baseline-schema must be 3, 4, 5 or 6")
     for deck in (args.deck_a, args.deck_b):
         if deck is not None and not DECK_NAME.match(deck):
             raise SystemExit(f"bad deck name {deck!r}")

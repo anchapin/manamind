@@ -158,17 +158,76 @@ def test_feature_sizes_and_pips() -> None:
 def test_schema_v5_combat_fields() -> None:
     # Pre-v5 decision dicts (no combat keys) encode the new slots as zeros.
     legacy = card_features(BEAR)
-    assert legacy[-3:] == [0.0, 0.0, 0.0]
-    # v5 appends atk/blk/blockcnt as the last three per-card features;
-    # blockcnt saturates at 5 blockers.
+    # v6 net-body slots now sit after combat; check combat at [-6:-3].
+    assert legacy[-6:-3] == [0.0, 0.0, 0.0]
+    # v5 appends atk/blk/blockcnt per card; blockcnt saturates at 5
+    # blockers.
     attacking = card_features(dict(BEAR, atk=True, blk=False, blockcnt=2))
-    assert attacking[-3:] == [1.0, 0.0, 0.4]
+    assert attacking[-6:-3] == [1.0, 0.0, 0.4]
     blocking = card_features(dict(BEAR, atk=False, blk=True, blockcnt=0))
-    assert blocking[-3:] == [0.0, 1.0, 0.0]
+    assert blocking[-6:-3] == [0.0, 1.0, 0.0]
     saturated = card_features(dict(BEAR, atk=True, blk=False, blockcnt=9))
-    assert saturated[-3:] == [1.0, 0.0, 1.0]
-    assert len(attacking) == CARD_FEATURES == 44
+    assert saturated[-6:-3] == [1.0, 0.0, 1.0]
+    assert len(attacking) == CARD_FEATURES == 47
     assert len(global_features(PRIORITY)) == GLOBAL_FEATURES
+
+
+def test_schema_v6_net_body_fields() -> None:
+    # Pre-v6 decisions (no counter keys) reduce the net body to the
+    # printed stats; only the persistent-counter slot encodes as zero.
+    legacy = card_features(BEAR)
+    assert legacy[-3:] == [0.2, 0.2, 0.0]
+    # Mossborn Hydra: 0/0 printed body with three +1/+1 counters encodes
+    # the 3/3 effective body the v3 layout could not see.
+    hydra = card_features(dict(BEAR, power=0, toughness=0, p1p1=3))
+    assert hydra[-3:] == [0.3, 0.3, 0.0]
+    # The raw counter delta drives the net body, not the capped v4 slots.
+    boosted = card_features(dict(BEAR, p1p1=9))
+    assert boosted[-3:] == [1.1, 1.1, 0.0]
+    # -1/-1 counters clamp the net body at zero, never negative.
+    shrunk = card_features(dict(BEAR, m1m1=5))
+    assert shrunk[-3:] == [0.0, 0.0, 0.0]
+    # Quest and other persistent counters land in the cnt slot, saturated
+    # at five; the bridge does not emit it yet.
+    quest = card_features(dict(BEAR, cnt=9))
+    assert quest[-1] == 1.0
+    assert len(hydra) == CARD_FEATURES == 47
+    assert len(global_features(PRIORITY)) == GLOBAL_FEATURES
+
+
+def test_load_pointer_net_pads_old_card_widths(tmp_path: Path) -> None:
+    net = ForgePointerNet()
+    full = net.state_dict()["card_mlp.0.weight"]
+    name_cols = full[:, full.shape[1] - NAME_DIM :]
+    # v5/v4/v3 checkpoints carry a narrower card-feature block with the
+    # name-embedding columns right after it; the net-body slots slot in
+    # between, so the zero pad is inserted, not appended.
+    for old_card, pad in ((44, 3), (41, 6), (23, 24)):
+        state = dict(net.state_dict())
+        state["card_mlp.0.weight"] = torch.cat(
+            [full[:, :old_card], name_cols], dim=1
+        )
+        path = tmp_path / f"card{old_card}.pt"
+        torch.save({"network": state, "config": {}}, path)
+        loaded, _ = load_pointer_net(str(path))
+        w = loaded.card_mlp[0].weight
+        assert w.shape[1] == CARD_FEATURES + NAME_DIM
+        assert torch.equal(w[:, :old_card], full[:, :old_card])
+        assert torch.equal(
+            w[:, old_card : old_card + pad],
+            torch.zeros(w.shape[0], pad),
+        )
+        assert torch.equal(w[:, CARD_FEATURES:], name_cols)
+
+
+def test_load_pointer_net_rejects_unknown_card_width(tmp_path: Path) -> None:
+    net = ForgePointerNet()
+    state = dict(net.state_dict())
+    state["card_mlp.0.weight"] = net.state_dict()["card_mlp.0.weight"][:, :45]
+    path = tmp_path / "bad.pt"
+    torch.save({"network": state, "config": {}}, path)
+    with pytest.raises(ValueError, match="card_mlp"):
+        load_pointer_net(str(path))
 
 
 def test_heads_shapes() -> None:

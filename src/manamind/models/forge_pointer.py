@@ -90,7 +90,7 @@ PHASES = (
     "CLEANUP",
 )
 DECISION_TYPES = ("priority", "attack", "block")
-CARD_FEATURES = len(TYPE_WORDS) + 5 + len(PIPS) + 1 + len(KEYWORDS) + 6
+CARD_FEATURES = len(TYPE_WORDS) + 5 + len(PIPS) + 1 + len(KEYWORDS) + 6 + 3
 GLOBAL_FEATURES = 10 + 6 + len(PHASES) + 1 + len(DECISION_TYPES)
 _COST_SYMBOL = re.compile(r"\{([^}]*)\}")
 
@@ -195,6 +195,18 @@ def card_features(card: Dict[str, Any]) -> List[float]:
         1.0 if card.get("atk") else 0.0,
         1.0 if card.get("blk") else 0.0,
         min(float(card.get("blockcnt", 0)), 5.0) / 5.0,
+    ]
+    # Schema v6 (net body): effective power/toughness, base stats plus the
+    # raw +-1/+1 counter delta (not the capped v4 slots), and one slot for
+    # quest and other persistent counters ("cnt"; the bridge does not emit
+    # it yet, so it packs 0 until it does). Decisions recorded before v6
+    # lack the counter keys, so the delta is 0 and the net body reduces to
+    # the printed stats; only the persistent-counter slot encodes as zero.
+    delta = float(card.get("p1p1", 0)) - float(card.get("m1m1", 0))
+    feats += [
+        min(max(float(card.get("power", 0)) + delta, 0.0), 15.0) / 10.0,
+        min(max(float(card.get("toughness", 0)) + delta, 0.0), 15.0) / 10.0,
+        min(float(card.get("cnt", 0)), 5.0) / 5.0,
     ]
     return feats
 
@@ -955,6 +967,37 @@ def load_pointer_net(
         config.pop("matchup_decks")
     net = ForgePointerNet(**config)
     state = dict(ckpt["network"])
+    cw = state.get("card_mlp.0.weight")
+    cproj = net.card_mlp[0]
+    assert isinstance(cproj, nn.Linear)
+    if cw is not None and cw.shape[1] != cproj.in_features:
+        # Widths by card-feature schema: v6 appends the net-body slots
+        # (net power/toughness and the persistent-counter count); v5/v4/v3
+        # are narrower still. The new card slots land BETWEEN the card
+        # features and the name-embedding columns, so the zero pad is
+        # inserted there, not appended at the end.
+        base_card = cproj.in_features - NAME_DIM
+        v5_card = base_card - 3
+        v4_card = v5_card - 3
+        v3_card = v4_card - len(KEYWORDS) - 3
+        widths = {
+            v3_card + NAME_DIM: "3",
+            v4_card + NAME_DIM: "4",
+            v5_card + NAME_DIM: "5",
+        }
+        if cw.shape[1] not in widths:
+            raise ValueError(
+                "card_mlp.0.weight has width "
+                f"{cw.shape[1]}; expected {cproj.in_features} "
+                f"(schema v6), {v5_card + NAME_DIM} (schema v5), "
+                f"{v4_card + NAME_DIM} (schema v4) or "
+                f"{v3_card + NAME_DIM} (schema v3)"
+            )
+        cut = cw.shape[1] - NAME_DIM
+        pad = torch.zeros(cw.shape[0], cproj.in_features - cw.shape[1])
+        state["card_mlp.0.weight"] = torch.cat(
+            [cw[:, :cut], pad, cw[:, cut:]], dim=1
+        )
     w = state.get("state_mlp.0.weight")
     proj = net.state_mlp[0]
     assert isinstance(proj, nn.Linear)
