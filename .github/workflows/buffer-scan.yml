@@ -1,0 +1,46 @@
+# Read-only scan of a self-play replay buffer for malformed records (#96).
+# Manual dispatch only, nothing runs on pushes or PRs. Writes nothing
+# outside results/.
+name: Buffer scan on home PC
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_name:
+        description: "Run dir under ~/manamind-runs whose buffer is scanned"
+        required: true
+        default: "selfplay_rg2614_wide2"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: home-pc-buffer-scan
+  cancel-in-progress: false
+
+jobs:
+  scan:
+    runs-on: [self-hosted, linux, manamind-train]
+    timeout-minutes: 30
+    env:
+      SCAN_RUN: ${{ github.event.inputs.run_name }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Scan buffer for malformed records
+        if: always()
+        run: |
+          set +e
+          mkdir -p results
+          PY=/home/alex/manamind-venv-alex-system/bin/python
+          if [ ! -x "$PY" ]; then PY=python3; fi
+          timeout 1500 "$PY" scripts/scan_buffer.py > results/buffer_scan.txt 2>&1
+          echo "scan exit=$?" >> results/buffer_scan.txt
+          tail -5 results/buffer_scan.txt
+
+      - name: Upload scan
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: buffer-scan-results
+          path: results/*

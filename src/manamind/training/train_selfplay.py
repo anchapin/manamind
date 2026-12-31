@@ -44,6 +44,7 @@ from typing import (
     Iterable,
     Iterator,
     List,
+    NoReturn,
     Optional,
     Sequence,
     Tuple,
@@ -83,6 +84,47 @@ def _maxrss_mb() -> int:
         return int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024)
     except (AttributeError, OSError, ValueError):
         return -1
+
+
+_CARD_LIST_KEYS = (
+    "battlefield",
+    "opp_battlefield",
+    "hand",
+    "graveyard",
+    "opp_graveyard",
+)
+
+
+def validate_decision_shapes(d: Any, where: str, pos: int) -> None:
+    """Raise a pinpointed ValueError for a malformed decision's cards (#96).
+
+    The encode path assumes every entry of the five board lists is a
+    card dict; a malformed record otherwise surfaces as an
+    interpreter-level failure in the middle of a multi-hour train (the
+    streamed round-10 crash of Dec 30). Checking while the corpus is
+    indexed names the record minutes into a run instead.
+    """
+    if not isinstance(d, dict):
+        raise ValueError(
+            f"{where} decision #{pos}: {type(d).__name__}, not a dict"
+        )
+    for key in _CARD_LIST_KEYS:
+        cards = d.get(key)
+        if cards is None:
+            continue
+        if not isinstance(cards, list):
+            raise ValueError(
+                f"{where} decision #{pos}: {key} is"
+                f" {type(cards).__name__}, not a list:"
+                f" {str(cards)[:120]!r}"
+            )
+        for i, card in enumerate(cards):
+            if not isinstance(card, dict):
+                raise ValueError(
+                    f"{where} decision #{pos} {key}[{i}]:"
+                    f" {type(card).__name__}, not a card dict:"
+                    f" {str(card)[:160]!r}"
+                )
 
 
 def matchup_decks_arg(args: argparse.Namespace) -> Optional[Tuple[str, ...]]:
@@ -242,6 +284,7 @@ class SelfplayCorpus:
             with plain.open("rb") as fh:
                 skip = skipped
                 skipped = 0
+                line_no = 0
                 while True:
                     offset = fh.tell()
                     line = fh.readline()
@@ -249,6 +292,7 @@ class SelfplayCorpus:
                         break
                     if not line.strip():
                         continue
+                    line_no += 1
                     if skip:
                         skip -= 1
                         continue
@@ -257,6 +301,10 @@ class SelfplayCorpus:
                     if len(decisions) != len(rec.get("returns", [])):
                         raise ValueError(
                             f"{plain}: decisions and returns differ"
+                        )
+                    for pos, d in enumerate(decisions):
+                        validate_decision_shapes(
+                            d, f"{plain.name} line {line_no}", pos
                         )
                     offsets.append(offset)
                     counts.append(len(decisions))
@@ -296,6 +344,12 @@ class SelfplayCorpus:
         """``(game, position)`` for decision ``index``."""
         game = self.game_id(index)
         return game, index - self._starts[game]
+
+    def file_name(self, game: int) -> str:
+        """Buffer file holding game ``game``, for pinpointed errors (#96)."""
+        plain = self._plain[self._file_of[game]]
+        assert plain is not None
+        return plain.name
 
     def _handle(self, file_index: int) -> Any:
         fh = self._fhs[file_index]
@@ -653,6 +707,39 @@ def _epoch_draw(
     return order
 
 
+def _pinpoint_stream_failure(
+    net: ForgePointerNet,
+    samples: SelfplaySamples,
+    members: List[int],
+    start: int,
+    batch: int,
+    geo: Dict[int, Tuple[int, int]],
+    held: Dict[int, Dict[str, Any]],
+    corpus: SelfplayCorpus,
+) -> NoReturn:
+    """Replay a failed batch record by record and name the offender (#96).
+
+    Re-runs the batch's decode (returns, distill) one slot at a time so
+    the raised ValueError names the corpus slot, game, position and
+    buffer file instead of a bare exception from inside the encode path.
+    """
+    for offset, slot in enumerate(members[start : start + batch]):
+        game, position = geo[slot]
+        rec = held[game]
+        try:
+            decision = rec["decisions"][position]
+            samples.slot_value(slot, rec["returns"][position])
+            net.distill(decision)
+        except Exception as exc:
+            raise ValueError(
+                f"training record fails at slot {slot}"
+                f" (game #{game} position #{position},"
+                f" {corpus.file_name(game)}):"
+                f" {type(exc).__name__}: {exc}"
+            ) from exc
+    raise RuntimeError("batch failed but every record replays cleanly")
+
+
 def _train_epochs_streamed(
     net: ForgePointerNet,
     opt: torch.optim.Optimizer,
@@ -711,21 +798,34 @@ def _train_epochs_streamed(
                 geo[slot] = (game, position)
                 if game not in held:
                     held[game] = corpus.game(game)
+            print(
+                f"SELFTRAINBLOCK: epoch {epoch + 1}/{epochs} block"
+                f" {b + 1}/{n_blocks} slots<{hi} games={len(held)}"
+                f" maxrss={_maxrss_mb()}MB",
+                flush=True,
+            )
             for start in range(0, len(members), batch):
-                chunk = []
-                for slot in members[start : start + batch]:
-                    game, position = geo[slot]
-                    rec = held[game]
-                    chunk.append(
-                        (
-                            rec["decisions"][position],
-                            samples.slot_value(slot, rec["returns"][position]),
+                try:
+                    chunk = []
+                    for slot in members[start : start + batch]:
+                        game, position = geo[slot]
+                        rec = held[game]
+                        chunk.append(
+                            (
+                                rec["decisions"][position],
+                                samples.slot_value(
+                                    slot, rec["returns"][position]
+                                ),
+                            )
                         )
+                    steps = [net.distill(d) for d, _ in chunk]
+                    loss, stats = distill_loss(
+                        steps, [r for _, r in chunk], value_coef
                     )
-                steps = [net.distill(d) for d, _ in chunk]
-                loss, stats = distill_loss(
-                    steps, [r for _, r in chunk], value_coef
-                )
+                except Exception:
+                    _pinpoint_stream_failure(
+                        net, samples, members, start, batch, geo, held, corpus
+                    )
                 opt.zero_grad()
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_(net.parameters(), 1.0)
