@@ -1014,9 +1014,9 @@ def test_schema_reaches_the_fork_probes(tmp_path: Path) -> None:
             assert cmd[cmd.index("--schema") + 1] == "4"
 
 
-@pytest.mark.parametrize("value", ["2", "0", "6"])
-def test_schema_must_be_3_4_or_5(tmp_path: Path, value: str) -> None:
-    with pytest.raises(SystemExit, match="--schema must be 3, 4 or 5"):
+@pytest.mark.parametrize("value", ["2", "0", "7"])
+def test_schema_must_be_3_4_5_or_6(tmp_path: Path, value: str) -> None:
+    with pytest.raises(SystemExit, match="--schema must be 3, 4, 5 or 6"):
         main(
             [
                 "--run-dir",
@@ -1084,7 +1084,7 @@ def test_gate_baseline_schema_is_validated() -> None:
                 "--gate-baseline",
                 "cd96/rounds/0001",
                 "--gate-baseline-schema",
-                "6",
+                "7",
             ]
         )
 
