@@ -86,44 +86,65 @@ def _maxrss_mb() -> int:
         return -1
 
 
-_CARD_LIST_KEYS = (
+_CARD_DICT_KEYS = (
     "battlefield",
     "opp_battlefield",
     "hand",
+)
+"""Lists whose entries encode as card dicts (card_features + name)."""
+
+_NAME_LIST_KEYS = (
     "graveyard",
     "opp_graveyard",
 )
+"""Lists whose entries encode as card-name strings.
+
+The forge-pointer encode path reads graveyard entries through
+``_names`` (``name_bucket(str(entry))``), and the state writer
+(planar-nexus ``player-view.ts``) emits ``graveyard: string[]``. Card
+dicts never appear here, so a dict entry is malformed data whose dict
+repr would silently land in a name bucket.
+"""
 
 
 def validate_decision_shapes(d: Any, where: str, pos: int) -> None:
     """Raise a pinpointed ValueError for a malformed decision's cards (#96).
 
-    The encode path assumes every entry of the five board lists is a
-    card dict; a malformed record otherwise surfaces as an
-    interpreter-level failure in the middle of a multi-hour train (the
-    streamed round-10 crash of Dec 30). Checking while the corpus is
-    indexed names the record minutes into a run instead.
+    The encode path reads the three board lists as card dicts
+    (``card_features`` + name) and the two graveyard lists as
+    card-name strings (``_names``); a malformed record otherwise
+    surfaces as an interpreter-level failure in the middle of a
+    multi-hour train (the streamed round-10 crash of Dec 30). Checking
+    while the corpus is indexed names the record minutes into a run
+    instead.
     """
     if not isinstance(d, dict):
         raise ValueError(
             f"{where} decision #{pos}: {type(d).__name__}, not a dict"
         )
-    for key in _CARD_LIST_KEYS:
-        cards = d.get(key)
-        if cards is None:
+    specs = [(key, d.get(key), True) for key in _CARD_DICT_KEYS]
+    specs += [(key, d.get(key), False) for key in _NAME_LIST_KEYS]
+    for key, entries, want_dicts in specs:
+        if entries is None:
             continue
-        if not isinstance(cards, list):
+        if not isinstance(entries, list):
             raise ValueError(
                 f"{where} decision #{pos}: {key} is"
-                f" {type(cards).__name__}, not a list:"
-                f" {str(cards)[:120]!r}"
+                f" {type(entries).__name__}, not a list:"
+                f" {str(entries)[:120]!r}"
             )
-        for i, card in enumerate(cards):
-            if not isinstance(card, dict):
+        for i, entry in enumerate(entries):
+            if want_dicts and not isinstance(entry, dict):
                 raise ValueError(
                     f"{where} decision #{pos} {key}[{i}]:"
-                    f" {type(card).__name__}, not a card dict:"
-                    f" {str(card)[:160]!r}"
+                    f" {type(entry).__name__}, not a card dict:"
+                    f" {str(entry)[:160]!r}"
+                )
+            if not want_dicts and not isinstance(entry, str):
+                raise ValueError(
+                    f"{where} decision #{pos} {key}[{i}]:"
+                    f" {type(entry).__name__}, not a card-name string:"
+                    f" {str(entry)[:160]!r}"
                 )
 
 
