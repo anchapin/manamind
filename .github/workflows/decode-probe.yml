@@ -1,0 +1,74 @@
+# Read-only decode probe: replay the streamed decode crash (#96).
+# Manual dispatch only, nothing runs on pushes or PRs. Writes nothing
+# outside results/ and never touches the real rounds dir.
+name: Decode probe on home PC
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_name:
+        description: "Run dir under ~/manamind-runs to probe"
+        required: true
+        default: "selfplay_rg2614_wide2"
+      code_ref:
+        description: "Checkout ref for the manamind code under probe"
+        required: false
+        default: "64b816f8fe78b189fa93ad73595e12eb94525b11"
+      train_args:
+        description: "Train flags after --data/--init/--out"
+        required: false
+        default: "--buffer-games 20000 --epochs 2 --seed 10 --onnx --kl-weighted --kl-eps 0.01 --expert-policy-weight 2.0 --imitation-epochs 2"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: home-pc-decode-probe
+  cancel-in-progress: false
+
+jobs:
+  probe:
+    runs-on: [self-hosted, linux, manamind-train]
+    timeout-minutes: 330
+    env:
+      PROBE_RUN: ${{ github.event.inputs.run_name }}
+      PROBE_ARGS: ${{ github.event.inputs.train_args }}
+      OMP_NUM_THREADS: "2"
+      MKL_NUM_THREADS: "2"
+    steps:
+      - name: Checkout probed code
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.code_ref }}
+          path: pkg
+
+      - name: Checkout probe script
+        uses: actions/checkout@v4
+        with:
+          path: probe
+
+      - name: Run decode probe
+        if: always()
+        run: |
+          set +e
+          mkdir -p results
+          PY=/home/alex/manamind-venv-alex-system/bin/python
+          if [ ! -x "$PY" ]; then PY=python3; fi
+          timeout 18000 "$PY" \
+            "$GITHUB_WORKSPACE/probe/scripts/decode_probe.py" \
+            --mode driver \
+            --pkg-src "$GITHUB_WORKSPACE/pkg/src" \
+            --data "/home/alex/manamind-runs/$PROBE_RUN/buffer" \
+            --init "/home/alex/manamind-runs/$PROBE_RUN/rounds/0000/last.pt" \
+            --results "$GITHUB_WORKSPACE/results" \
+            --stage-timeout 9000 \
+            -- $PROBE_ARGS > results/decode_probe.log 2>&1
+          echo "probe exit=$?" >> results/decode_probe.log
+          tail -20 results/decode_probe.log
+
+      - name: Upload probe results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: decode-probe-results
+          path: results/*
