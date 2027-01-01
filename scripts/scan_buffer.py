@@ -83,6 +83,18 @@ def main() -> int:
         print(f"FATAL: no buffer dir at {buffer_dir}", flush=True)
         return 1
     files = _buffer_files(buffer_dir)
+    rows_fn = None
+    try:
+        from buffer_rows import rows_pass as rows_fn
+    except Exception as exc:  # pragma: no cover - diagnostic path
+        print(f"rows pass: OFF ({type(exc).__name__}: {exc})", flush=True)
+    if rows_fn is not None:
+        try:
+            used = rows_fn(buffer_dir, files, t0, budget_s)
+            budget_s = max(60.0, budget_s - used)
+        except Exception as exc:  # pragma: no cover - diagnostic path
+            print(f"rows pass failed: {type(exc).__name__}: {exc}", flush=True)
+        deadline = t0 + budget_s
     print(f"files={len(files)} (newest first):", flush=True)
     for name, path in files:
         st = path.stat()
