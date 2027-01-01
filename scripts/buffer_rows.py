@@ -129,7 +129,7 @@ def rows_pass(
         p.strip() for p in os.environ.get("ROWS_FILES", DEFAULT_ROWS_FILES).split(",") if p.strip()
     ]
     rows_games = max(2, int(os.environ.get("ROWS_GAMES", "8")))
-    deadline = t0 + 0.4 * budget_s
+    deadline = t0 + 0.55 * budget_s
     out_path = Path("results") / "rows_dump.json"
     out_path.parent.mkdir(parents=True, exist_ok=True)
     chosen = [
@@ -137,6 +137,10 @@ def rows_pass(
         for name, path in sorted(files)
         if any(fnmatch.fnmatch(name, q) for q in patterns)
     ]
+    # Expert-anchor files first: they are the diagnostic target and the
+    # plain-jsonl self-play files are ~1.5 GB each, so the sub-budget must
+    # not be spent on them before the expert rows are aggregated.
+    chosen.sort(key=lambda t: (0 if "_expert" in t[0] else 1, t[0]))
     print(
         f"ROWS files={patterns or 'ALL'} selected={[n for n, _ in chosen]}"
         f" sub_budget={0.4 * budget_s:.0f}s",

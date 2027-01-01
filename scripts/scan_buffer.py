@@ -194,6 +194,10 @@ def main() -> int:
                                 )
                                 continue
                             for ci, card in enumerate(cards):
+                                if key in ("graveyard", "opp_graveyard") and isinstance(
+                                    card, str
+                                ):
+                                    continue
                                 if not isinstance(card, dict):
                                     finding(
                                         f"{name} line {line_no} pos"
