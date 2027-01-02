@@ -11,7 +11,6 @@ import torch
 from manamind.models.forge_pointer import (
     CARD_FEATURES,
     CARD_SCHEMA,
-    card_feature_width,
     DECK_BUCKETS,
     DECK_DIM,
     GLOBAL_FEATURES,
@@ -21,6 +20,7 @@ from manamind.models.forge_pointer import (
     ForgePointerNet,
     ImitateOutput,
     actor_critic_loss,
+    card_feature_width,
     card_features,
     deck_bucket,
     global_features,
@@ -28,8 +28,8 @@ from manamind.models.forge_pointer import (
     life_potential,
     load_pointer_net,
     opp_history_features,
-    state_feature_width,
     shaped_returns,
+    state_feature_width,
 )
 from manamind.training.train_forge import (
     EXPERT_DATA,
