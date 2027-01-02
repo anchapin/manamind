@@ -42,7 +42,7 @@ import torch
 from torch import nn
 
 from manamind.models.forge_pointer import (
-    CARD_FEATURES,
+    CARD_SCHEMA,
     DECISION_TYPES,
     DECK_BUCKETS,
     DECK_DIM,
@@ -56,6 +56,7 @@ from manamind.models.forge_pointer import (
     TYPE_WORDS,
     Decision,
     ForgePointerNet,
+    card_feature_width,
     card_features,
     deck_bucket,
     global_features,
@@ -243,16 +244,19 @@ class PointerExport(nn.Module):
         return value, priority, attack, block
 
 
-def _cards(cards: Sequence[Dict[str, Any]]) -> Tuple[np.ndarray, ...]:
+def _cards(
+    cards: Sequence[Dict[str, Any]], schema: int = CARD_SCHEMA
+) -> Tuple[np.ndarray, ...]:
     """Features, name buckets, and mask; one zero row when empty."""
+    width = card_feature_width(schema)
     if not cards:
         return (
-            np.zeros((1, CARD_FEATURES), np.float32),
+            np.zeros((1, width), np.float32),
             np.zeros(1, np.int64),
             np.zeros(1, np.float32),
         )
     return (
-        np.asarray([card_features(c) for c in cards], np.float32),
+        np.asarray([card_features(c, schema) for c in cards], np.float32),
         np.asarray(
             [name_bucket(str(c.get("name", ""))) for c in cards], np.int64
         ),
@@ -316,11 +320,11 @@ def _hist_sample() -> Dict[str, Any]:
     }
 
 
-def pack(d: Decision) -> Inputs:
+def pack(d: Decision, schema: int = CARD_SCHEMA) -> Inputs:
     """Graph inputs for one decision (the reference a host mirrors)."""
     out: Inputs = {}
     for zone, key in zip(ZONES, ("hand", "battlefield", "opp_battlefield")):
-        x, ids, m = _cards(d.get(key, []))
+        x, ids, m = _cards(d.get(key, []), schema)
         out.update({f"{zone}_x": x, f"{zone}_id": ids, f"{zone}_m": m})
     for grave, key in zip(GRAVES, ("graveyard", "opp_graveyard")):
         ids, m = _names(d.get(key, []))
@@ -337,20 +341,20 @@ def pack(d: Decision) -> Inputs:
     t = d.get("t")
     options = d.get("options", []) if t == "priority" else []
     pri_cards = [o.get("card", {}) for o in options]
-    out["pri_x"], out["pri_id"], _ = _cards(pri_cards)
+    out["pri_x"], out["pri_id"], _ = _cards(pri_cards, schema)
     flags = [
         [float(bool(o.get("land"))), float(bool(o.get("spell")))]
         for o in options
     ]
     out["pri_flags"] = np.asarray(flags or [[0.0, 0.0]], np.float32)
     attackers = d.get("options", []) if t == "attack" else []
-    out["att_x"], out["att_id"], _ = _cards(attackers)
+    out["att_x"], out["att_id"], _ = _cards(attackers, schema)
     block = t == "block"
     out["blk_x"], out["blk_id"], _ = _cards(
-        d.get("blockers", []) if block else []
+        d.get("blockers", []) if block else [], schema
     )
     out["batt_x"], out["batt_id"], _ = _cards(
-        d.get("attackers", []) if block else []
+        d.get("attackers", []) if block else [], schema
     )
     return out
 
@@ -383,7 +387,7 @@ def schema(net: ForgePointerNet) -> Dict[str, Any]:
         "state_dim": net.state_dim,
         "inputs": list(INPUT_NAMES),
         "outputs": list(OUTPUT_NAMES),
-        "card_features": CARD_FEATURES,
+        "card_features": card_feature_width(net.card_schema),
         "global_features": GLOBAL_FEATURES,
         "name_buckets": NAME_BUCKETS,
         "name_dim": NAME_DIM,
@@ -426,7 +430,8 @@ def export(net: ForgePointerNet, out_dir: Path) -> Path:
             "deck": "red",
             "opp_deck": "green",
             "opp_history": _hist_sample(),
-        }
+        },
+        net.card_schema,
     )
     args = tuple(torch.from_numpy(sample[n]) for n in INPUT_NAMES)
     axes: Dict[str, Dict[int, str]] = {}
@@ -498,7 +503,7 @@ def max_abs_diff(
     sess = ort.InferenceSession(str(model), providers=["CPUExecutionProvider"])
     worst = 0.0
     for d in decisions:
-        got = unpack(d, sess.run(list(OUTPUT_NAMES), pack(d)))
+        got = unpack(d, sess.run(list(OUTPUT_NAMES), pack(d, net.card_schema)))
         ref = torch_reference(net, d)
         for key in OUTPUT_NAMES:
             a = np.asarray(got[key], np.float64)

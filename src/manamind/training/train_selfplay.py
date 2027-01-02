@@ -56,6 +56,7 @@ import torch
 import torch.nn as nn
 
 from manamind.models.forge_pointer import (
+    CARD_SCHEMA,
     ForgePointerNet,
     OppDeckProbe,
     distill_loss,
@@ -1421,6 +1422,7 @@ def save_checkpoint(
             "config": {
                 "card_dim": net.card_dim,
                 "state_dim": net.state_dim,
+                "card_schema": net.card_schema,
                 **(
                     {"matchup_decks": list(net.matchup_decks)}
                     if net.matchup_decks
@@ -1474,12 +1476,26 @@ def run(args: argparse.Namespace) -> Dict[str, Any]:
         train_samples, value_source_meta = searched
     matchup = matchup_decks_arg(args)
     if args.init is not None:
-        net, prev = load_pointer_net(str(args.init), matchup_decks=matchup)
+        net, prev = load_pointer_net(
+            str(args.init), matchup_decks=matchup, card_schema=args.schema
+        )
         parent_games = int((prev or {}).get("selfplay_games_total", 0))
         if args.flush_value_head:
             reset_value_head(net)
     else:
-        net, parent_games = ForgePointerNet(matchup_decks=matchup), 0
+        net, parent_games = (
+            ForgePointerNet(matchup_decks=matchup, card_schema=args.schema),
+            0,
+        )
+    cproj = net.card_mlp[0]
+    assert isinstance(cproj, nn.Linear)
+    sproj = net.state_mlp[0]
+    assert isinstance(sproj, nn.Linear)
+    print(
+        f"NETSCHEMA: card_schema={net.card_schema}"
+        f" card_in={cproj.in_features} state_in={sproj.in_features}",
+        flush=True,
+    )
     opt = torch.optim.Adam(net.parameters(), lr=args.lr)
     probe: Optional[OppDeckProbe] = None
     probe_opt: Optional[torch.optim.Optimizer] = None
@@ -1774,6 +1790,15 @@ def build_parser() -> argparse.ArgumentParser:
     )
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--init", type=Path, default=None, help="start from .pt")
+    ap.add_argument(
+        "--schema",
+        type=int,
+        default=CARD_SCHEMA,
+        choices=(3, 4, 5, 6),
+        help="card-feature schema to pack and build the net at; the loop "
+        "passes its recipe's value so a pinned-schema chain trains at its "
+        "recipe schema instead of the repo's current one",
+    )
     ap.add_argument("--buffer-games", type=int, default=BUFFER_GAMES)
     ap.add_argument("--epochs", type=int, default=1)
     ap.add_argument("--batch", type=int, default=64)

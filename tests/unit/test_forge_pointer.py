@@ -10,6 +10,7 @@ import torch
 
 from manamind.models.forge_pointer import (
     CARD_FEATURES,
+    CARD_SCHEMA,
     DECK_BUCKETS,
     DECK_DIM,
     GLOBAL_FEATURES,
@@ -19,6 +20,7 @@ from manamind.models.forge_pointer import (
     ForgePointerNet,
     ImitateOutput,
     actor_critic_loss,
+    card_feature_width,
     card_features,
     deck_bucket,
     global_features,
@@ -27,6 +29,7 @@ from manamind.models.forge_pointer import (
     load_pointer_net,
     opp_history_features,
     shaped_returns,
+    state_feature_width,
 )
 from manamind.training.train_forge import (
     EXPERT_DATA,
@@ -706,3 +709,102 @@ def test_imitation_loss_weights_rescale_policy() -> None:
     assert stats_u["bc_nll"] == pytest.approx(0.5)
     with pytest.raises(ValueError):
         imitation_loss(steps, returns, weights=[1.0, 3.0])
+
+
+def test_card_feature_widths_and_slices() -> None:
+    for schema, width in ((3, 23), (4, 41), (5, 44), (6, 47)):
+        assert len(card_features(BEAR, schema)) == width
+    full = card_features(BEAR)
+    for schema in (3, 4, 5):
+        assert (
+            card_features(BEAR, schema) == full[: card_feature_width(schema)]
+        )
+    with pytest.raises(ValueError, match="card schema"):
+        card_features(BEAR, 7)
+    with pytest.raises(ValueError, match="card schema"):
+        card_feature_width(2)
+    assert card_feature_width(CARD_SCHEMA) == CARD_FEATURES == 47
+
+
+def test_net_pinned_schema_builds_narrow() -> None:
+    net = ForgePointerNet(card_dim=8, state_dim=16, card_schema=5)
+    assert net.card_mlp[0].in_features == 44 + NAME_DIM
+    assert net.state_mlp[0].in_features == state_feature_width(5, 8)
+    assert not hasattr(net, "opp_attn_q")
+    s = net.encode_state(PRIORITY)
+    assert s.shape == (16,)
+    assert net.priority_logits(s, PRIORITY["options"]).shape == (3,)
+    # The default net is unchanged: v6 width and the attention modules.
+    wide = ForgePointerNet()
+    assert wide.card_mlp[0].in_features == CARD_FEATURES + NAME_DIM
+    assert wide.state_mlp[0].in_features == state_feature_width(6, 64)
+    assert hasattr(wide, "opp_attn_q")
+
+
+def test_load_pointer_net_pinned_schema_exact(tmp_path: Path) -> None:
+    net = ForgePointerNet(card_dim=8, state_dim=16, card_schema=5)
+    state = net.state_dict()
+    # With the schema in the config and pinned: exact, no padding.
+    path = tmp_path / "v5cfg.pt"
+    torch.save(
+        {
+            "network": state,
+            "config": {
+                "card_dim": 8,
+                "state_dim": 16,
+                "card_schema": 5,
+            },
+        },
+        path,
+    )
+    loaded, _ = load_pointer_net(str(path), card_schema=5)
+    for key, tensor in state.items():
+        assert torch.equal(loaded.state_dict()[key], tensor)
+    # The wide2 case: a v5 checkpoint written before the config field,
+    # loaded with the schema pinned from the CLI.
+    path2 = tmp_path / "v5legacy.pt"
+    # rounds/0009's case: card_dim/state_dim in the config, the schema
+    # field predating it.
+    torch.save(
+        {"network": state, "config": {"card_dim": 8, "state_dim": 16}},
+        path2,
+    )
+    loaded2, _ = load_pointer_net(str(path2), card_schema=5)
+    assert loaded2.card_mlp[0].in_features == 44 + NAME_DIM
+    assert torch.equal(
+        loaded2.state_dict()["card_mlp.0.weight"],
+        state["card_mlp.0.weight"],
+    )
+    assert torch.equal(
+        loaded2.state_dict()["state_mlp.0.weight"],
+        state["state_mlp.0.weight"],
+    )
+
+
+def test_load_pointer_net_pinned_state_pad(tmp_path: Path) -> None:
+    net = ForgePointerNet(card_dim=8, state_dim=16, card_schema=5)
+    state = dict(net.state_dict())
+    full = state["state_mlp.0.weight"]
+    v2 = full[:, : state_feature_width(2, 8)]
+    state["state_mlp.0.weight"] = v2
+    path = tmp_path / "v2.pt"
+    torch.save(
+        {"network": state, "config": {"card_dim": 8, "state_dim": 16}},
+        path,
+    )
+    loaded, _ = load_pointer_net(str(path), card_schema=5)
+    w = loaded.state_mlp[0].weight
+    assert w.shape[1] == state_feature_width(5, 8)
+    assert torch.equal(w[:, : v2.shape[1]], v2)
+    assert torch.equal(
+        w[:, v2.shape[1] :],
+        torch.zeros(w.shape[0], full.shape[1] - v2.shape[1]),
+    )
+
+
+def test_load_pointer_net_pinned_rejects_wider(tmp_path: Path) -> None:
+    wide = ForgePointerNet(card_dim=8, state_dim=16)
+    path = tmp_path / "v6.pt"
+    torch.save({"network": wide.state_dict(), "config": {}}, path)
+    with pytest.raises(ValueError, match="card_mlp"):
+        load_pointer_net(str(path), card_schema=5)
