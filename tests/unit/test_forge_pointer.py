@@ -717,8 +717,7 @@ def test_card_feature_widths_and_slices() -> None:
     full = card_features(BEAR)
     for schema in (3, 4, 5):
         assert (
-            card_features(BEAR, schema)
-            == full[: card_feature_width(schema)]
+            card_features(BEAR, schema) == full[: card_feature_width(schema)]
         )
     with pytest.raises(ValueError, match="card schema"):
         card_features(BEAR, 7)

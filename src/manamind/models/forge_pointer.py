@@ -439,10 +439,7 @@ class ForgePointerNet(nn.Module):
         if not cards:
             return torch.zeros(0, self.card_dim, device=dev)
         feats = torch.tensor(
-            [
-                card_features(c, self.card_schema)
-                for c in cards
-            ],
+            [card_features(c, self.card_schema) for c in cards],
             dtype=torch.float32,
             device=dev,
         )

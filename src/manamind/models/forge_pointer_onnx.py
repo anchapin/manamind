@@ -503,9 +503,7 @@ def max_abs_diff(
     sess = ort.InferenceSession(str(model), providers=["CPUExecutionProvider"])
     worst = 0.0
     for d in decisions:
-        got = unpack(
-            d, sess.run(list(OUTPUT_NAMES), pack(d, net.card_schema))
-        )
+        got = unpack(d, sess.run(list(OUTPUT_NAMES), pack(d, net.card_schema)))
         ref = torch_reference(net, d)
         for key in OUTPUT_NAMES:
             a = np.asarray(got[key], np.float64)
