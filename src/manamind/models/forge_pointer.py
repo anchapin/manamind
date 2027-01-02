@@ -90,7 +90,50 @@ PHASES = (
     "CLEANUP",
 )
 DECISION_TYPES = ("priority", "attack", "block")
-CARD_FEATURES = len(TYPE_WORDS) + 5 + len(PIPS) + 1 + len(KEYWORDS) + 6 + 3
+BASE_CARD_FEATURES = len(TYPE_WORDS) + 5 + len(PIPS) + 1
+CARD_SCHEMA = 6
+CARD_FEATURES = BASE_CARD_FEATURES + len(KEYWORDS) + 9
+
+
+def card_feature_width(schema: int) -> int:
+    """Card-feature vector width for one card-feature schema (3-6).
+
+    v3: base stats. v4 (feat1): + keyword flags, marked damage and the
+    +-1/+1 counter counts. v5 (combat1): + per-card combat assignment.
+    v6 (net-body): + effective power/toughness and the persistent-
+    counter slot. Each schema appends to the previous one, so a
+    narrower vector is a prefix of the wider one and slicing the v6
+    vector reproduces the older encodes exactly.
+    """
+    if schema not in (3, 4, 5, 6):
+        raise ValueError(f"card schema {schema!r} not in (3, 4, 5, 6)")
+    width = BASE_CARD_FEATURES
+    if schema >= 4:
+        width += len(KEYWORDS) + 3
+    if schema >= 5:
+        width += 3
+    if schema >= 6:
+        width += 3
+    return width
+
+
+def state_feature_width(schema: int, card_dim: int) -> int:
+    """State-vector width for a schema and the net's ``card_dim``.
+
+    The three card zones and two name lists are schema-independent;
+    deck identity joins at v2, opponent history at v3 and the
+    opponent-attention output (``card_dim`` wide, last column) at v6.
+    """
+    width = 3 * 2 * card_dim + 2 * NAME_DIM + GLOBAL_FEATURES
+    if schema >= 2:
+        width += 2 * DECK_DIM
+    if schema >= 3:
+        width += HISTORY_FEATURES
+    if schema >= 6:
+        width += card_dim
+    return width
+
+
 GLOBAL_FEATURES = 10 + 6 + len(PHASES) + 1 + len(DECISION_TYPES)
 _COST_SYMBOL = re.compile(r"\{([^}]*)\}")
 
@@ -138,8 +181,16 @@ def deck_bucket(name: str) -> int:
     return 0 if not lower else 1 + zlib.crc32(lower.encode("utf-8")) % 255
 
 
-def card_features(card: Dict[str, Any]) -> List[float]:
-    """Numeric features for one card dict from the bridge."""
+def card_features(
+    card: Dict[str, Any], schema: int = CARD_SCHEMA
+) -> List[float]:
+    """Numeric features for one card dict from the bridge.
+
+    ``schema`` pins the card-feature schema (3-6); an older schema
+    slices the v6 vector to its width, which is exactly the pre-#178
+    encode for records recorded before #178.
+    """
+    width = card_feature_width(schema)
     type_line = str(card.get("type", "")).lower()
     feats = [1.0 if w in type_line else 0.0 for w in TYPE_WORDS]
     feats += [
@@ -208,6 +259,8 @@ def card_features(card: Dict[str, Any]) -> List[float]:
         min(max(float(card.get("toughness", 0)) + delta, 0.0), 15.0) / 10.0,
         min(float(card.get("cnt", 0)), 5.0) / 5.0,
     ]
+    if schema < CARD_SCHEMA:
+        return feats[:width]
     return feats
 
 
@@ -300,17 +353,20 @@ class ForgePointerNet(nn.Module):
         card_dim: int = 64,
         state_dim: int = 128,
         matchup_decks: Optional[Sequence[str]] = None,
+        card_schema: int = CARD_SCHEMA,
     ) -> None:
         super().__init__()
         self.card_dim = card_dim
         self.state_dim = state_dim
+        self.card_schema = card_schema
+        card_in = card_feature_width(card_schema) + NAME_DIM
         self.name_emb = nn.Embedding(NAME_BUCKETS, NAME_DIM)
         # Deck identity (manamind #96): one shared table for own and opponent
         # deck ids, zero-initialized so a v1 checkpoint loads bit-identically.
         self.deck_emb = nn.Embedding(DECK_BUCKETS, DECK_DIM)
         nn.init.zeros_(self.deck_emb.weight)
         self.card_mlp = nn.Sequential(
-            nn.Linear(CARD_FEATURES + NAME_DIM, card_dim),
+            nn.Linear(card_in, card_dim),
             nn.ReLU(),
             nn.Linear(card_dim, card_dim),
             nn.ReLU(),
@@ -321,20 +377,18 @@ class ForgePointerNet(nn.Module):
         # into the mean+max pool. The output projection starts at zero, so
         # a v6 net computes exactly what a v5 net computes at step 0 and
         # every older checkpoint loads unchanged.
-        self.opp_attn_heads = 2
-        self.opp_attn_q = nn.Linear(2 * card_dim, card_dim, bias=False)
-        self.opp_attn_k = nn.Linear(card_dim, card_dim, bias=False)
-        self.opp_attn_v = nn.Linear(card_dim, card_dim, bias=False)
-        self.opp_attn_out = nn.Linear(card_dim, card_dim, bias=False)
-        nn.init.zeros_(self.opp_attn_out.weight)
+        self._use_opp_attn = card_schema >= 6
+        if self._use_opp_attn:
+            self.opp_attn_heads = 2
+            self.opp_attn_q = nn.Linear(2 * card_dim, card_dim, bias=False)
+            self.opp_attn_k = nn.Linear(card_dim, card_dim, bias=False)
+            self.opp_attn_v = nn.Linear(card_dim, card_dim, bias=False)
+            self.opp_attn_out = nn.Linear(card_dim, card_dim, bias=False)
+            nn.init.zeros_(self.opp_attn_out.weight)
         zones = 3 * 2 * card_dim + 2 * NAME_DIM
-        state_in = (
-            zones
-            + GLOBAL_FEATURES
-            + 2 * DECK_DIM
-            + HISTORY_FEATURES
-            + card_dim
-        )
+        state_in = zones + GLOBAL_FEATURES + 2 * DECK_DIM + HISTORY_FEATURES
+        if self._use_opp_attn:
+            state_in += card_dim
         self.state_mlp = nn.Sequential(
             nn.Linear(state_in, state_dim),
             nn.ReLU(),
@@ -385,7 +439,12 @@ class ForgePointerNet(nn.Module):
         if not cards:
             return torch.zeros(0, self.card_dim, device=dev)
         feats = torch.tensor(
-            [card_features(c) for c in cards], dtype=torch.float32, device=dev
+            [
+                card_features(c, self.card_schema)
+                for c in cards
+            ],
+            dtype=torch.float32,
+            device=dev,
         )
         ids = torch.tensor(
             [name_bucket(str(c.get("name", ""))) for c in cards], device=dev
@@ -470,10 +529,11 @@ class ForgePointerNet(nn.Module):
                 dtype=torch.float32,
                 device=self._device(),
             ),
-            # Appended LAST: the compat loader zero-pads old checkpoints on
-            # the right, so the column order here is the load contract.
-            self.opp_attention(own_pool, opp_cards),
         ]
+        if self._use_opp_attn:
+            # Appended LAST: the compat loader zero-pads old checkpoints
+            # on the right, so the column order here is the load contract.
+            parts.append(self.opp_attention(own_pool, opp_cards))
         state: torch.Tensor = self.state_mlp(torch.cat(parts))
         return state
 
@@ -940,7 +1000,9 @@ def actor_critic_loss(
 
 
 def load_pointer_net(
-    path: str, matchup_decks: Optional[Sequence[str]] = None
+    path: str,
+    matchup_decks: Optional[Sequence[str]] = None,
+    card_schema: Optional[int] = None,
 ) -> Tuple[ForgePointerNet, Optional[dict]]:
     """Load a checkpoint written by ``train_forge``.
 
@@ -965,6 +1027,11 @@ def load_pointer_net(
         config["matchup_decks"] = list(decks)
     elif "matchup_decks" in config:
         config.pop("matchup_decks")
+    if card_schema is not None:
+        # A pinned schema builds the net at that schema even when the
+        # checkpoint predates the config field; width mismatches then
+        # surface below instead of silently padding to v6.
+        config["card_schema"] = int(card_schema)
     net = ForgePointerNet(**config)
     state = dict(ckpt["network"])
     cw = state.get("card_mlp.0.weight")
@@ -976,22 +1043,13 @@ def load_pointer_net(
         # are narrower still. The new card slots land BETWEEN the card
         # features and the name-embedding columns, so the zero pad is
         # inserted there, not appended at the end.
-        base_card = cproj.in_features - NAME_DIM
-        v5_card = base_card - 3
-        v4_card = v5_card - 3
-        v3_card = v4_card - len(KEYWORDS) - 3
-        widths = {
-            v3_card + NAME_DIM: "3",
-            v4_card + NAME_DIM: "4",
-            v5_card + NAME_DIM: "5",
-        }
+        widths = {card_feature_width(s) + NAME_DIM: s for s in (3, 4, 5)}
         if cw.shape[1] not in widths:
             raise ValueError(
                 "card_mlp.0.weight has width "
                 f"{cw.shape[1]}; expected {cproj.in_features} "
-                f"(schema v6), {v5_card + NAME_DIM} (schema v5), "
-                f"{v4_card + NAME_DIM} (schema v4) or "
-                f"{v3_card + NAME_DIM} (schema v3)"
+                f"(schema {net.card_schema}) or a zero-padded older "
+                f"schema {sorted(widths.values())}"
             )
         cut = cw.shape[1] - NAME_DIM
         pad = torch.zeros(cw.shape[0], cproj.in_features - cw.shape[1])
@@ -1006,15 +1064,13 @@ def load_pointer_net(
         # (``card_dim`` wide) after the history inputs; v5/v2/v1 are
         # narrower still. The attention output is the LAST input column,
         # so every older checkpoint zero-pads on the right.
-        v5_width = proj.in_features - net.card_dim
-        v2_width = v5_width - HISTORY_FEATURES
-        v1_width = v2_width - 2 * DECK_DIM
-        if w.shape[1] not in (v5_width, v2_width, v1_width):
+        older = [state_feature_width(s, net.card_dim) for s in (1, 2, 5)]
+        if w.shape[1] not in older:
             raise ValueError(
                 "state_mlp.0.weight has width "
                 f"{w.shape[1]}; expected {proj.in_features} "
-                f"(schema v6), {v5_width} (schema v5), {v2_width} "
-                f"(schema v2) or {v1_width} (schema v1)"
+                f"(schema {net.card_schema}) or a zero-padded older "
+                f"schema {sorted(set(older))}"
             )
         pad = torch.zeros(w.shape[0], proj.in_features - w.shape[1])
         state["state_mlp.0.weight"] = torch.cat([w, pad], dim=1)

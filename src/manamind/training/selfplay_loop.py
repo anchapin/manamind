@@ -796,6 +796,11 @@ def run_round(
         + value_td_flags(args)
         + matchup_flags(args)
         + mix_flags(args)
+        # The trainer packs and builds its net at the recipe's card
+        # schema; without this the trainer follows the repo's current
+        # schema and a mid-experiment schema change breaks the gate
+        # (manamind #96, wide2 round 10).
+        + schema_flags(args),
     )
     gate_base, gate_base_schema = gate_target(args, run_dir, champ)
     gate = run_gate(
